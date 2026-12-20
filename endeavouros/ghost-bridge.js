@@ -51,9 +51,30 @@
     await sleep(i < 300 ? 100 : 1000);
   }
 
+  // Album cover closest to 300 px (shown at 84 px, sharp on HiDPI too).
+  function pickImage(sources) {
+    let best = null;
+    for (const s of sources || []) {
+      if (!s || !s.url) continue;
+      const w = Number(s.width) || 300;
+      if (!best || Math.abs(w - 300) < Math.abs(best.w - 300)) best = { url: s.url, w };
+    }
+    return best ? best.url : "";
+  }
+
+  function imageUrl(uri) {
+    // "spotify:image:<id>" -> https://i.scdn.co/image/<id>
+    if (typeof uri !== "string") return "";
+    if (uri.startsWith("https://")) return uri;
+    return uri.startsWith("spotify:image:")
+      ? "https://i.scdn.co/image/" + uri.slice("spotify:image:".length)
+      : "";
+  }
+
   function trackFromSearch(entry) {
     const t = entry && entry.item && entry.item.data;
     if (!t || !t.uri) return null;
+    const album = t.albumOfTrack || {};
     return {
       uri: t.uri,
       name: t.name || "",
@@ -63,6 +84,7 @@
         .join(", "),
       duration_ms:
         Number(t.duration && t.duration.totalMilliseconds) || 0,
+      image: pickImage(album.coverArt && album.coverArt.sources),
     };
   }
 
@@ -158,16 +180,20 @@
           console.error("ghost-bridge: seek failed", err);
         }
       }
-      return { ok: true, data: { uri } };
+      // Fallback cover for the window if search had none.
+      let image = "";
+      try {
+        const item = (Spicetify.Player.data || {}).item || {};
+        const meta = item.metadata || {};
+        if (item.uri === uri) image = imageUrl(meta.image_large_url || meta.image_url);
+      } catch (err) {
+        image = "";
+      }
+      return { ok: true, data: { uri, image } };
     }
 
     if (cmd.cmd === "pause") {
       Spicetify.Player.pause();
-      return { ok: true, data: {} };
-    }
-
-    if (cmd.cmd === "resume") {
-      Spicetify.Player.play();
       return { ok: true, data: {} };
     }
 

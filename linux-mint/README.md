@@ -42,12 +42,11 @@ Edit `~/.config/ghost-tray/config.json`:
 | `min_track_seconds` | skip Spotify tracks shorter than this (default 10, 0 = never skip) |
 | `lead_in_seconds` | start position inside the track (default 2, 0 = from the start) |
 | `volume_percent` | Spotify volume while mirroring (default 0, silent) |
-| `log_lines` | log ring shown in the status window (default 200) |
 
 ## Day to day
 
-- Tray icon: green = mirroring, grey = idle, amber = paused, red = error (bridge unavailable or other problem). Menu: Open window, Pause/Resume, Quit. Left-click opens the window where Mint's tray supports activation; the menu's Open window item always does.
-- Status window (dark theme): state, current track, 5 most recent ListenBrainz tracks, last poll, editable settings (ListenBrainz username/token, poll interval, track limits, start position, volume), Save settings, Pause/Resume, Quit, and the recent log. Saving settings writes `~/.config/ghost-tray/config.json` and applies them immediately.
+- Tray icon (black and white glass ghost): bright ghost = mirroring, dim ghost = idle, ghost with a pause badge = paused, ghost with a ! badge = error (bridge unavailable or other problem). Menu: Open window, Pause/Resume, Quit. Left-click opens the window where Mint's tray supports activation; the menu's Open window item always does.
+- Status window (black and white): state, current track with its album cover, 5 most recent ListenBrainz tracks, and glass buttons for Pause/Resume, Settings (ListenBrainz username/token, poll interval, track limits, start position, volume) and Quit. The log is in `~/.config/ghost-tray/ghost-tray.log`. Saving settings writes `~/.config/ghost-tray/config.json` and applies them immediately.
 - If the tray icon is missing, open the window with `cd ~/.local/share/ghost-tray && venv/bin/python -m ghost_tray`. If the app is already running, this opens its existing window instead of starting a second copy.
 - Quit pauses Spotify before exiting.
 - On Cinnamon/MATE/XFCE the tray icon sits in the notification area; if the tray library is unavailable, the tkinter status window opens by itself.

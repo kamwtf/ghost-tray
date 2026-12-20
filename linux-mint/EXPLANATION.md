@@ -90,8 +90,7 @@ Example:
   "poll_interval": 5.0,
   "min_track_seconds": 10.0,
   "lead_in_seconds": 2.0,
-  "volume_percent": 0,
-  "log_lines": 200
+  "volume_percent": 0
 }
 ```
 
@@ -108,7 +107,6 @@ Save the file (`Ctrl+O`, Enter, then `Ctrl+X` in nano).
 | `min_track_seconds` | Ignore tracks shorter than this many seconds (default 10, 0 = never skip) |
 | `lead_in_seconds` | Start position inside the Spotify track (default 2, 0 = from the start) |
 | `volume_percent` | Spotify volume while mirroring (default 0 = silent) |
-| `log_lines` | How many log lines the status window keeps (default 200) |
 
 No Spotify client ID, secret, redirect URI, device name, or token is needed.
 
@@ -146,14 +144,16 @@ connected inside Spotify; see troubleshooting.
 Just play music in your other app like normal. Within about 5 seconds Spotify
 starts the same track silently. When you stop playing, Spotify pauses.
 
-- **Tray icon colors:** green = mirroring, grey = idle, amber = paused, red = error.
+- **Tray icon:** a black-and-white glass ghost. Bright ghost = mirroring, dim ghost = idle, ghost with a pause badge = paused, ghost with a ! badge = error.
 - **Tray menu:** Open window (shows status + settings), Pause/Resume, Quit.
-- **Window (dark theme):** current state, the mirrored track, your 5 most recent
-  ListenBrainz tracks, last poll time, editable settings, recent log lines, and
-  Pause/Resume, Save settings, and Quit buttons.
+- **Window (black and white):** the current state, the mirrored track with its
+  album cover (taken from Spotify's own search result), your 5 most recent
+  ListenBrainz tracks, and three glass buttons: Pause/Resume, Settings (the gear)
+  and Quit (the power button). The full log lives in
+  `~/.config/ghost-tray/ghost-tray.log`.
 - **Settings in the window:** edit ListenBrainz username/token, poll interval,
-  skip-under seconds, start position, or volume percent, then click
-  **Save settings**. Changes are written to
+  skip-under seconds, start position, or volume percent (open them with the
+  gear), then click **Save**. Changes are written to
   `~/.config/ghost-tray/config.json` and applied immediately — no service
   restart needed.
 - **Quit** pauses Spotify before exiting.
@@ -207,7 +207,7 @@ socket, so ghost-tray listens on `127.0.0.1:9100` (local machine only) and the
 extension long-polls it: each `/poll` request is held open until a command
 is ready (or 20 s pass), so the bridge is idle between commands and replies
 are near-instant. The app queues commands (`state`, `search`,
-`play`, `pause`, `resume`, `volume`); the extension executes them inside
+`play`, `pause`, `volume`); the extension executes them inside
 Spotify and posts the results back to `/reply`. `/health` shows whether the
 extension is connected. Search uses Spotify's internal `searchTracks` GraphQL
 query, so it avoids the Web API rate limit.
