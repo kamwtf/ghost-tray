@@ -46,7 +46,7 @@ Edit `~/.config/ghost-tray/config.json`:
 ## Day to day
 
 - Tray icon (black and white glass ghost): bright ghost = mirroring, dim ghost = idle, ghost with a pause badge = paused, ghost with a ! badge = error (bridge unavailable or other problem). Menu: Open window, Pause/Resume, Quit. Left-click opens the window where Mint's tray supports activation; the menu's Open window item always does.
-- Status window (black and white): state, current track with its album cover, 5 most recent ListenBrainz tracks, and glass buttons for Pause/Resume, Settings (ListenBrainz username/token, poll interval, track limits, start position, volume) and Quit. The log is in `~/.config/ghost-tray/ghost-tray.log`. Saving settings writes `~/.config/ghost-tray/config.json` and applies them immediately.
+- Status window (black and white): state, current track with its album cover (from Deezer, falling back to Spotify), 5 most recent ListenBrainz tracks, and glass buttons for Pause/Resume, Settings (ListenBrainz username/token, poll interval, track limits, start position, volume) and Quit. The log is in `~/.config/ghost-tray/ghost-tray.log`. Saving settings writes `~/.config/ghost-tray/config.json` and applies them immediately.
 - If the tray icon is missing, open the window with `cd ~/.local/share/ghost-tray && venv/bin/python -m ghost_tray`. If the app is already running, this opens its existing window instead of starting a second copy.
 - Quit pauses Spotify before exiting.
 - On Cinnamon/MATE/XFCE the tray icon sits in the notification area; if the tray library is unavailable, the tkinter status window opens by itself.

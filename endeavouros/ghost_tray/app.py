@@ -46,8 +46,11 @@ DEFAULTS: dict[str, Any] = {
     "volume_percent": 0,
 }
 
-# Where album covers may be downloaded from (Spotify's image CDN only).
-COVER_HOSTS = ("scdn.co", "spotifycdn.com")
+# Album covers: Deezer's public search API first (no account or key needed),
+# then the cover from Spotify's own search result. Images are only downloaded
+# over HTTPS from these image CDNs.
+DEEZER_SEARCH = "https://api.deezer.com/search"
+COVER_HOSTS = ("dzcdn.net", "scdn.co", "spotifycdn.com")
 COVER_SIZE = 84
 
 
@@ -142,6 +145,27 @@ class Snapshot:
     recent: list[tuple[str, str, int]] = field(default_factory=list)
     cover: bytes | None = None  # PNG, already rounded/framed for the window
     cover_seq: int = 0
+
+
+def norm_text(text: str) -> str:
+    cleaned = "".join(ch.lower() if ch.isalnum() else " " for ch in text)
+    return " ".join(cleaned.split())
+
+
+def match_score(name: str, artist: str, cand_name: str, cand_artist: str) -> float:
+    """0..1 similarity of a candidate track to the one ListenBrainz reports."""
+    target_name, target_artist = norm_text(name), norm_text(artist)
+    item_name, item_artist = norm_text(cand_name), norm_text(cand_artist)
+    name_score = difflib.SequenceMatcher(None, target_name, item_name).ratio()
+    artist_score = difflib.SequenceMatcher(None, target_artist, item_artist).ratio()
+    if target_artist and item_artist and (
+        target_artist in item_artist or item_artist in target_artist
+    ):
+        artist_score = max(artist_score, 0.95)
+    return name_score * 0.6 + artist_score * 0.4
+
+
+MATCH_THRESHOLD = 0.55
 
 
 class ListenBrainzError(RuntimeError):
@@ -535,11 +559,6 @@ class BridgeClient:
         data = result.get("data")
         return data if isinstance(data, dict) else {}
 
-    @staticmethod
-    def _norm(text: str) -> str:
-        cleaned = "".join(ch.lower() if ch.isalnum() else " " for ch in text)
-        return " ".join(cleaned.split())
-
     def state(self) -> dict[str, Any]:
         return self._command("state", timeout=6.0)
 
@@ -547,24 +566,16 @@ class BridgeClient:
         query = f"{name} {artist}".strip()
         data = self._command("search", {"q": query}, timeout=10.0)
         items = data.get("items") or []
-        target_name = self._norm(name)
-        target_artist = self._norm(artist)
         best: tuple[float, dict[str, Any]] | None = None
         for item in items:
             if not isinstance(item, dict):
                 continue
-            item_name = self._norm(str(item.get("name") or ""))
-            item_artist = self._norm(str(item.get("artist") or ""))
-            name_score = difflib.SequenceMatcher(None, target_name, item_name).ratio()
-            artist_score = difflib.SequenceMatcher(None, target_artist, item_artist).ratio()
-            if target_artist and item_artist and (
-                target_artist in item_artist or item_artist in target_artist
-            ):
-                artist_score = max(artist_score, 0.95)
-            score = name_score * 0.6 + artist_score * 0.4
+            score = match_score(
+                name, artist, str(item.get("name") or ""), str(item.get("artist") or "")
+            )
             if best is None or score > best[0]:
                 best = (score, item)
-        if best is None or best[0] < 0.55 or not best[1].get("uri"):
+        if best is None or best[0] < MATCH_THRESHOLD or not best[1].get("uri"):
             return None
         item = best[1]
         return {
@@ -609,6 +620,7 @@ class Engine:
         self._cover: bytes | None = None
         self._cover_seq = 0
         self._cover_cache: dict[str, bytes] = {}
+        self._deezer_cache: dict[str, str] = {}
         self._last_poll = 0.0
         self._current_key: str | None = None
         self._skipped_key: str | None = None
@@ -695,6 +707,59 @@ class Engine:
                 return
             self._cover = png
             self._cover_seq += 1
+
+    def _deezer_cover_url(self, name: str, artist: str) -> str:
+        """Find the album cover URL for a track on Deezer ("" if none)."""
+        key = f"{norm_text(artist)}|{norm_text(name)}"
+        if key in self._deezer_cache:
+            return self._deezer_cache[key]
+        url = ""
+        queries = (f'artist:"{artist}" track:"{name}"', f"{artist} {name}")
+        try:
+            for q in queries:
+                resp = self.http.get(
+                    DEEZER_SEARCH, params={"q": q, "limit": 10}, timeout=(3, 6)
+                )
+                if resp.status_code != 200:
+                    break
+                payload = resp.json()
+                items = payload.get("data") if isinstance(payload, dict) else None
+                if not isinstance(items, list):
+                    break  # quota/error response: don't retry the second query
+                best: tuple[float, str] | None = None
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    album = item.get("album") or {}
+                    cover = str(album.get("cover_medium") or album.get("cover_big") or "")
+                    if not cover:
+                        continue
+                    score = match_score(
+                        name,
+                        artist,
+                        str(item.get("title") or ""),
+                        str((item.get("artist") or {}).get("name") or ""),
+                    )
+                    if best is None or score > best[0]:
+                        best = (score, cover)
+                if best is not None and best[0] >= MATCH_THRESHOLD:
+                    url = best[1]
+                    break
+        except (requests.RequestException, ValueError) as exc:
+            self.log.info("deezer cover lookup failed: %s", exc)
+            return ""  # not cached: try again next time
+        if len(self._deezer_cache) >= 64:
+            self._deezer_cache.pop(next(iter(self._deezer_cache)))
+        self._deezer_cache[key] = url
+        return url
+
+    def _find_cover(self, track: tuple[str, str], fallback_urls: list[str]) -> bytes | None:
+        """Deezer first, then the Spotify cover URLs we already have."""
+        for url in [self._deezer_cover_url(*track), *fallback_urls]:
+            png = self._load_cover(url)
+            if png is not None:
+                return png
+        return None
 
     def _load_cover(self, url: str) -> bytes | None:
         """Download and render the album cover (cached; Spotify's CDN only)."""
@@ -966,7 +1031,11 @@ class Engine:
         if paused:
             self._wake.set()  # paused mid-play: next loop pauses Spotify at once
             return
-        self._show_cover(self._load_cover(resolved.get("image") or str(played.get("image") or "")))
+        self._show_cover(
+            self._find_cover(
+                track, [str(resolved.get("image") or ""), str(played.get("image") or "")]
+            )
+        )
 
     def run(self) -> None:
         self.log.info(

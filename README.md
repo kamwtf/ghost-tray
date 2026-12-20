@@ -74,7 +74,7 @@ After it finishes:
 - **Real playback, real history.** Spotify's own client streams the track, so play counts, presence and Wrapped reflect real listening.
 - **ListenBrainz only.** No Last.fm and no extra scrobbler credentials. A user token is optional.
 - **Localhost bridge.** The Python app listens on `127.0.0.1:9100`; the Spicetify extension polls it and drives `Spicetify.Player` inside Spotify.
-- **Matte black-and-white glass window** (frosted, Glass Mint style). The mirrored track with its album cover (from Spotify's own search result, no extra service), your five most recent ListenBrainz tracks, and matte glass Pause, Settings and Quit buttons. Settings apply immediately, no restart. It idles at well under 1% CPU.
+- **Matte black-and-white glass window** (frosted, Glass Mint style). The mirrored track with its album cover (from Deezer's public search, no account or key; falls back to Spotify's own cover), your five most recent ListenBrainz tracks, and matte glass Pause, Settings and Quit buttons. Settings apply immediately, no restart. It idles at well under 1% CPU.
 - **Tray controls.** A glass ghost: bright = mirroring, dim = idle, pause badge = paused, ! badge = error. Menu: **Open window**, **Pause/Resume**, **Quit**. Quit pauses Spotify before exiting.
 - **Plays nice with re-runs.** Existing Spotify, Spicetify, adblock, app files or config are detected before setup touches them.
 - **Safe by default.** Mirrors silently at 0% volume, starts 2 s in, and skips clips shorter than 10 s; all adjustable.
