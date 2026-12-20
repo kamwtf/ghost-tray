@@ -634,7 +634,7 @@ class Engine:
         self._search_error: str | None = None
         self._play_error: str | None = None
         self.http = requests.Session()
-        self.http.headers.update({"User-Agent": "ghost-tray/1.0"})
+        self.http.headers.update({"User-Agent": "ghost-tray/1.1"})
         self.listenbrainz = ListenBrainzClient(
             str(config["listenbrainz_user"]),
             str(config.get("listenbrainz_token") or ""),
