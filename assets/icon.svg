@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="ghost-tray">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="10" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#222b36"/>
+      <stop offset="1" stop-color="#0d1116"/>
+    </linearGradient>
+    <linearGradient id="ghost" x1="44" y1="28" x2="84" y2="94" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#63f0b0"/>
+      <stop offset="1" stop-color="#2bbf85"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)" stroke="#303b47" stroke-width="2"/>
+  <path d="M40 92V56c0-16 10-28 24-28s24 12 24 28v36l-8-8-8 8-8-8-8 8-8-8-8 8z" fill="url(#ghost)"/>
+  <rect x="52" y="52" width="9" height="14" rx="4.5" fill="#0f141a"/>
+  <rect x="67" y="52" width="9" height="14" rx="4.5" fill="#0f141a"/>
+  <path d="M56 74c2.6 2.2 5.3 3.2 8 3.2s5.4-1 8-3.2" fill="none" stroke="#0f141a" stroke-width="3" stroke-linecap="round"/>
+  <path d="M22 106h84" stroke="#2bbf85" stroke-width="3" stroke-linecap="round" opacity=".5"/>
+  <circle cx="102" cy="38" r="5" fill="#3ddc97"/>
+  <path d="M102 29a9 9 0 0 1 9 9M102 22a16 16 0 0 1 16 16" fill="none" stroke="#3ddc97" stroke-width="3" stroke-linecap="round" opacity=".7"/>
+</svg>

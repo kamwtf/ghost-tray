@@ -1,0 +1,74 @@
+# ghost-tray — EndeavourOS / Arch edition
+
+> New here? See [EXPLANATION.md](EXPLANATION.md) for a plain-English step-by-step guide, including where the config file lives.
+
+Mirrors whatever is actually playing on another app (via ListenBrainz "playing now") onto the local Spotify desktop client. Playback is driven **inside** the Spotify client by a Spicetify extension (`ghost-bridge.js`), so **no Spotify Web API playback calls** are made and **free Spotify accounts work** — no Spotify token or developer app needed. The real client streams the track, so play counts, presence, and Wrapped reflect real listening. Pauses when ListenBrainz goes quiet. No farming loops.
+
+## How to use it — the short version
+
+1. **Install.** Open a terminal in this folder and run `./setup.sh`. It installs the packages, Spotify, Spicetify, the ghost-bridge extension, and adblock, builds the app environment, creates the config, and enables the background service.
+2. **Fill the config.** Open `~/.config/ghost-tray/config.json` in a text editor and set `listenbrainz_user` to your ListenBrainz username. Save.
+3. **Restart Spotify once** so Spicetify loads `ghost-bridge.js`.
+4. **Start it.** `systemctl --user start ghost-tray.service`. It now starts by itself at every login.
+5. **Use it.** Play music in your other app like normal. Within ~5 seconds the Spotify desktop client starts the same track silently (volume 0). When you stop listening, it pauses. That's it.
+
+Launch Spotify with `spotify-adblock` (or its menu entry) to keep it ad-free; the mirror works either way.
+
+## What you need first
+
+- EndeavourOS or another Arch-based system with a normal desktop login.
+- A Spotify account (Free or Premium), logged into the Spotify desktop client on this machine.
+- Your music app submitting "playing now" updates to ListenBrainz (https://listenbrainz.org), plus your ListenBrainz username. A user token is optional.
+- Internet access for the installer (pacman, AUR Spotify, Spicetify installer, Rust toolchain/spotify-adblock source).
+- An AUR helper (`yay` or `paru`) is recommended; setup builds `yay` automatically if neither is installed.
+
+## What setup.sh does on EndeavourOS
+
+- `pacman -S --needed`: `base-devel`, `python`, `python-pip`, `tk`, `curl`, `gnupg`, `ca-certificates`, `git`.
+- Installs Spotify (`spotify` AUR package) with `yay` or `paru` (building `yay` if needed).
+- Installs Spicetify CLI via its installer, copies `ghost-bridge.js` into `~/.config/spicetify/Extensions/` (refreshing the internal search hash from the installed Spotify under `/opt/spotify` or `/usr/share/spotify`), registers it, and runs `spicetify backup apply`.
+- Builds `spotify-adblock` from source with Rust/Cargo into `/usr/local/lib/spotify-adblock.so`, writes `/etc/spotify-adblock/config.toml`, and writes the `/usr/local/bin/spotify-adblock` wrapper.
+- Copies `ghost_tray` to `~/.local/share/ghost-tray/ghost_tray`, creates a venv with `requests`, `pystray`, `Pillow`, writes the config template, installs `ghost-tray.service` under systemd --user, and enables it at login.
+- If Spotify, Spicetify, spotify-adblock, app files, or the config already exist, setup asks whether to keep, reinstall/rebuild, replace, or remove them (use `--yes` to accept defaults and migrate old Last.fm/Spotify keys).
+
+## Config keys
+
+Edit `~/.config/ghost-tray/config.json`:
+
+| key | meaning |
+|---|---|
+| `listenbrainz_user` | ListenBrainz username (required) |
+| `listenbrainz_token` | optional ListenBrainz user token for authenticated requests |
+| `bridge_url` | local address ghost-tray listens on for the bridge extension (default `http://127.0.0.1:9100`) |
+| `poll_interval` | seconds between ListenBrainz polls (default 5) |
+| `min_track_seconds` | skip Spotify tracks shorter than this (default 10) |
+| `lead_in_seconds` | start position inside the track (default 2) |
+| `volume_percent` | Spotify volume while mirroring (default 0, silent) |
+| `log_lines` | log ring shown in the status window (default 200) |
+
+## Day to day
+
+- Tray icon: green = mirroring, grey = idle, amber = paused, red = error (bridge unavailable or other problem). Menu: Open window, Pause/Resume, Quit. Left-click opens the window where the desktop's tray supports activation; the menu's Open window item always does.
+- Status window (dark theme): state, current track, 5 most recent ListenBrainz tracks, last poll, editable settings (ListenBrainz username/token, poll interval, track limits, start position, volume), Save settings, Pause/Resume, Quit, and the recent log. Saving settings writes `~/.config/ghost-tray/config.json` and applies them immediately.
+- If the tray icon is missing, open the window with `cd ~/.local/share/ghost-tray && venv/bin/python -m ghost_tray`. If the app is already running, this opens its existing window instead of starting a second copy.
+- Quit pauses Spotify before exiting.
+- If the tray icon does not appear, the tkinter status window opens on its own.
+- On Hyprland/Sway without a StatusNotifier host, add `exec systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR` to your compositor config so the service can see the display.
+- After a Spotify update, re-run `spicetify backup apply` (or `~/.spicetify/spicetify backup apply`) and restart Spotify.
+
+## Logs and control
+
+```bash
+systemctl --user status ghost-tray.service
+journalctl --user -u ghost-tray.service -f
+tail -n 50 ~/.config/ghost-tray/ghost-tray.log
+systemctl --user restart ghost-tray.service
+curl -s http://127.0.0.1:9100/health   # {"ok":true,"extension_connected":true} when Spotify is connected
+```
+
+## Fixes
+
+- Spotify updated and Spicetify/bridge looks gone, or search starts returning no matches: re-run `./setup.sh` to refresh Spicetify and the extension's search hash, run `spicetify backup apply`, then relaunch Spotify through `spotify-adblock`.
+- Spotify is flatpak instead of the AUR `spotify` package: this installer uses the AUR package; remove the flatpak to avoid two clients.
+- `spotify-adblock` build fails: re-run `./setup.sh` and choose rebuild (`r`), or use plain Spotify.
+- Change any config value: edit the JSON, then `systemctl --user restart ghost-tray.service`.

@@ -1,0 +1,216 @@
+// ghost-bridge.js — local control door between Spicetify and the ghost-tray app.
+// Install: cp to ~/.config/spicetify/Extensions/, then
+//   spicetify config extensions ghost-bridge.js
+//   spicetify apply
+// Restart Spotify.
+//
+// Spotify's renderer has no Node.js `require`, so this extension cannot open a
+// listening socket itself. Instead it polls the ghost-tray app's local HTTP
+// server on 127.0.0.1:9100 and executes playback commands through
+// Spicetify.Player / Spicetify.GraphQL. Works on FREE Spotify accounts: no
+// Spotify Web API playback calls are made from the tray app.
+//
+// Search uses Spotify's own internal "searchTracks" persisted GraphQL query,
+// the same one the desktop client uses, so it does not hit the Web API rate
+// limit. The hash below is replaced with the current one by setup.sh; if
+// Spotify updates and search stops matching, rerun setup.sh or reinstall.
+
+(function () {
+  const BASE = "http://127.0.0.1:9100";
+  const POLL_MS = 200;
+  const MAX_RESULTS = 8;
+
+  // Current Spotify 1.2.63 (xpui-routes-search.js). setup.sh refreshes this.
+  const DEFAULT_SEARCH_TRACKS_HASH =
+    "bc1ca2fcd0ba1013a0fc88e6cc4f190af501851e3dafd3e1ef85840297694428";
+
+  if (typeof Spicetify === "undefined" || !Spicetify.Player) {
+    console.error("ghost-bridge: Spicetify.Player unavailable");
+    return;
+  }
+
+  function trackFromSearch(entry) {
+    const t = entry && entry.item && entry.item.data;
+    if (!t || !t.uri) return null;
+    return {
+      uri: t.uri,
+      name: t.name || "",
+      artist: ((t.artists && t.artists.items) || [])
+        .map((a) => a && a.profile && a.profile.name)
+        .filter(Boolean)
+        .join(", "),
+      duration_ms:
+        Number(t.duration && t.duration.totalMilliseconds) || 0,
+    };
+  }
+
+  function getState() {
+    let d = {};
+    try {
+      d = Spicetify.Player.data || {};
+    } catch (err) {
+      d = {};
+    }
+    const item = d.item || {};
+    const dur = item.duration || {};
+    let playing = false;
+    try {
+      playing =
+        typeof Spicetify.Player.isPlaying === "function"
+          ? Boolean(Spicetify.Player.isPlaying())
+          : false;
+    } catch (err) {
+      playing = false;
+    }
+    let progress = 0;
+    try {
+      progress =
+        typeof Spicetify.Player.getProgress === "function"
+          ? Spicetify.Player.getProgress()
+          : 0;
+    } catch (err) {
+      progress = 0;
+    }
+    return {
+      playing,
+      uri: item.uri || null,
+      name: item.name || null,
+      artist: (item.artists || []).map((a) => a.name).filter(Boolean).join(", ") || null,
+      progress,
+      duration: Number(dur.milliseconds || item.duration_ms || 0),
+    };
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function searchTracks(searchTerm, limit) {
+    const defs = (Spicetify.GraphQL && Spicetify.GraphQL.Definitions) || {};
+    const def = defs.searchTracks || {
+      name: "searchTracks",
+      operation: "query",
+      sha256Hash: DEFAULT_SEARCH_TRACKS_HASH,
+      value: null,
+    };
+    return Spicetify.GraphQL.Request(def, {
+      searchTerm,
+      offset: 0,
+      limit,
+      includeAudiobooks: true,
+      includePreReleases: true,
+    });
+  }
+
+  async function handle(cmd) {
+    const params = cmd.params || {};
+
+    if (cmd.cmd === "state") {
+      return { ok: true, data: getState() };
+    }
+
+    if (cmd.cmd === "search") {
+      const q = params.q || "";
+      if (!q) return { ok: false, error: "missing q" };
+      const r = await searchTracks(q, MAX_RESULTS);
+      const raw =
+        (r &&
+          r.data &&
+          r.data.searchV2 &&
+          r.data.searchV2.tracksV2 &&
+          r.data.searchV2.tracksV2.items) ||
+        [];
+      const items = raw
+        .slice(0, MAX_RESULTS)
+        .map(trackFromSearch)
+        .filter(Boolean);
+      return { ok: true, data: { items } };
+    }
+
+    if (cmd.cmd === "play") {
+      const uri = params.uri;
+      const position = Number(params.position_ms || 0);
+      if (!uri) return { ok: false, error: "missing uri" };
+      await Promise.resolve(Spicetify.Player.playUri(uri));
+      if (Number.isFinite(position) && position > 0) {
+        await sleep(350);
+        try {
+          Spicetify.Player.seek(Math.round(position));
+        } catch (err) {
+          console.error("ghost-bridge: seek failed", err);
+        }
+      }
+      return { ok: true, data: { uri } };
+    }
+
+    if (cmd.cmd === "pause") {
+      Spicetify.Player.pause();
+      return { ok: true, data: {} };
+    }
+
+    if (cmd.cmd === "resume") {
+      Spicetify.Player.play();
+      return { ok: true, data: {} };
+    }
+
+    if (cmd.cmd === "volume") {
+      const percent = Number(params.percent);
+      if (params.percent === undefined || !Number.isFinite(percent)) {
+        return { ok: false, error: "missing or invalid percent" };
+      }
+      const clamped = Math.max(0, Math.min(100, percent));
+      Spicetify.Player.setVolume(clamped / 100);
+      return { ok: true, data: { percent: clamped } };
+    }
+
+    return { ok: false, error: "unknown command: " + String(cmd.cmd) };
+  }
+
+  let connected = false;
+  let stopped = false;
+
+  async function pollLoop() {
+    if (stopped) return;
+    try {
+      const res = await fetch(BASE + "/poll", { cache: "no-store" });
+      if (res.ok) {
+        if (!connected) {
+          connected = true;
+          console.log("ghost-bridge: connected to ghost-tray on " + BASE);
+        }
+        const cmd = await res.json();
+        if (cmd && cmd.id) {
+          let reply;
+          try {
+            reply = await handle(cmd);
+          } catch (err) {
+            reply = {
+              ok: false,
+              error: String(err && err.message ? err.message : err),
+            };
+          }
+          reply.id = cmd.id;
+          try {
+            await fetch(BASE + "/reply", {
+              method: "POST",
+              headers: { "Content-Type": "text/plain;charset=UTF-8" },
+              body: JSON.stringify(reply),
+            });
+          } catch (err) {
+            console.error("ghost-bridge: reply failed", err);
+          }
+        }
+      }
+    } catch (err) {
+      connected = false;
+    }
+    setTimeout(pollLoop, POLL_MS);
+  }
+
+  pollLoop();
+
+  // Clean up if Spotify ever unloads/reloads the extension page.
+  window.addEventListener("beforeunload", () => {
+    stopped = true;
+  });
+})();

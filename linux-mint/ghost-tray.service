@@ -1,0 +1,15 @@
+[Unit]
+Description=ghost-tray — ListenBrainz to Spotify mirror
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/ghost-tray
+ExecStart=%h/.local/share/ghost-tray/venv/bin/python -m ghost_tray
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
