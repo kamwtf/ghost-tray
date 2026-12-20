@@ -634,7 +634,7 @@ class Engine:
         self._search_error: str | None = None
         self._play_error: str | None = None
         self.http = requests.Session()
-        self.http.headers.update({"User-Agent": "ghost-tray/1.1"})
+        self.http.headers.update({"User-Agent": "ghost-tray/1.1.1"})
         self.listenbrainz = ListenBrainzClient(
             str(config["listenbrainz_user"]),
             str(config.get("listenbrainz_token") or ""),
@@ -1048,11 +1048,7 @@ class Engine:
             self.bridge.state()
             self.log.info("ghost-bridge reachable at %s", self.bridge.base_url)
         except BridgeError as exc:
-            self.log.warning(
-                "%s — install/enable ghost-bridge.js in Spicetify, restart Spotify, "
-                "then restart ghost-tray.service",
-                exc,
-            )
+            self.log.warning("%s", exc)  # the message already says how to fix it
             self._set_state("error", note=self.BRIDGE_NOTE)
         while not self.stop_event.is_set():
             try:

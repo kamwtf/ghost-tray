@@ -38,7 +38,8 @@ The script:
 2. Installs Spotify (official apt repo), Spicetify, and spotify-adblock.
 3. Copies `ghost-bridge.js` into `~/.config/spicetify/Extensions/`, registers it
    in Spicetify, and runs `spicetify backup apply`.
-4. Copies the tray app to `~/.local/share/ghost-tray` and builds its Python venv.
+4. Copies the tray app to `~/.local/share/ghost-tray`, builds its Python venv,
+   and adds ghost-tray to your app menu (Sound & Video).
 5. Creates the config file and enables the `ghost-tray.service` user service.
 
 **If something is already installed**, setup asks what to do:
@@ -230,7 +231,7 @@ query, so it avoids the Web API rate limit.
   Then restart Spotify. This is the only routine maintenance step.
 - **Reconfigure:** edit `~/.config/ghost-tray/config.json` and run
   `systemctl --user restart ghost-tray.service`, or open the tray menu's
-  **Open window**, change the settings there, and click **Save settings**
+  **Open window**, open Settings with the gear, change them, and click **Save**
   (applies immediately).
 - **Remove ghost-tray completely:**
 
@@ -239,6 +240,7 @@ systemctl --user disable --now ghost-tray.service
 rm -f ~/.config/systemd/user/ghost-tray.service
 systemctl --user daemon-reload
 rm -rf ~/.local/share/ghost-tray ~/.config/ghost-tray
+rm -f ~/.local/share/applications/ghost-tray.desktop ~/.local/share/icons/hicolor/*/apps/ghost-tray.png
 # optional: remove the extension
 rm -f ~/.config/spicetify/Extensions/ghost-bridge.js
 spicetify config extensions ghost-bridge.js- && spicetify apply

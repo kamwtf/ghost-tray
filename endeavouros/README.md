@@ -28,7 +28,7 @@ Launch Spotify with `spotify-adblock` (or its menu entry) to keep it ad-free; th
 - Installs Spotify (`spotify` AUR package) with `yay` or `paru` (building `yay` if needed).
 - Installs Spicetify CLI via its installer, copies `ghost-bridge.js` into `~/.config/spicetify/Extensions/` (refreshing the internal search hash from the installed Spotify under `/opt/spotify` or `/usr/share/spotify`), registers it, and runs `spicetify backup apply`.
 - Builds `spotify-adblock` from source with Rust/Cargo into `/usr/local/lib/spotify-adblock.so`, writes `/etc/spotify-adblock/config.toml`, and writes the `/usr/local/bin/spotify-adblock` wrapper.
-- Copies `ghost_tray` to `~/.local/share/ghost-tray/ghost_tray`, creates a venv with `requests`, `pystray`, `Pillow`, writes the config template, installs `ghost-tray.service` under systemd --user, and enables it at login.
+- Copies `ghost_tray` to `~/.local/share/ghost-tray/ghost_tray`, creates a venv with `requests`, `pystray`, `Pillow`, adds a ghost-tray launcher to the app menu, writes the config template, installs `ghost-tray.service` under systemd --user, and enables it at login.
 - If Spotify, Spicetify, spotify-adblock, app files, or the config already exist, setup asks whether to keep, reinstall/rebuild, replace, or remove them (use `--yes` to accept defaults and migrate old Last.fm/Spotify keys).
 
 ## Config keys
