@@ -40,9 +40,9 @@ Edit `~/.config/ghost-tray/config.json`:
 | `listenbrainz_user` | ListenBrainz username (required) |
 | `listenbrainz_token` | optional ListenBrainz user token for authenticated requests |
 | `bridge_url` | local address ghost-tray listens on for the bridge extension (default `http://127.0.0.1:9100`) |
-| `poll_interval` | seconds between ListenBrainz polls (default 5) |
-| `min_track_seconds` | skip Spotify tracks shorter than this (default 10) |
-| `lead_in_seconds` | start position inside the track (default 2) |
+| `poll_interval` | seconds between ListenBrainz polls (default 5, minimum 1) |
+| `min_track_seconds` | skip Spotify tracks shorter than this (default 10, 0 = never skip) |
+| `lead_in_seconds` | start position inside the track (default 2, 0 = from the start) |
 | `volume_percent` | Spotify volume while mirroring (default 0, silent) |
 | `log_lines` | log ring shown in the status window (default 200) |
 

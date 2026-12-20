@@ -14,8 +14,11 @@ import errno
 import json
 import logging
 import logging.handlers
+import math
 import os
+import select
 import signal
+import socket
 import sys
 import threading
 import time
@@ -60,7 +63,54 @@ def config_path() -> Path:
     return Path.home() / ".config" / "ghost-tray" / "config.json"
 
 
+# key -> (friendly label, minimum allowed value)
+NUMBER_RULES: dict[str, tuple[str, float]] = {
+    "poll_interval": ("Poll interval", 1.0),
+    "min_track_seconds": ("Skip-under value", 0.0),
+    "lead_in_seconds": ("Start position", 0.0),
+}
+
+
+def validate_config(raw: dict[str, Any], *, require_user: bool) -> dict[str, Any]:
+    """Merge raw values over DEFAULTS and normalise them.
+
+    The single source of truth for config rules, shared by the config file
+    loader and the GUI's Save settings button. Raises ConfigError.
+    """
+    cfg = dict(DEFAULTS)
+    cfg.update(raw)
+    cfg["listenbrainz_user"] = str(cfg.get("listenbrainz_user") or "").strip()
+    cfg["listenbrainz_token"] = str(cfg.get("listenbrainz_token") or "").strip()
+    if require_user and not cfg["listenbrainz_user"]:
+        raise ConfigError("ListenBrainz username is required")
+    for key, (label, minimum) in NUMBER_RULES.items():
+        try:
+            value = float(str(cfg[key]).strip())
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{label} ({key}) must be a number") from exc
+        if not math.isfinite(value) or value < minimum:
+            raise ConfigError(f"{label} ({key}) must be at least {minimum:g}")
+        cfg[key] = value
+    try:
+        volume = float(str(cfg["volume_percent"]).strip())
+        if not math.isfinite(volume):
+            raise ValueError(volume)
+        cfg["volume_percent"] = max(0, min(100, int(round(volume))))
+    except (TypeError, ValueError) as exc:
+        raise ConfigError("Volume (volume_percent) must be a number from 0 to 100") from exc
+    try:
+        cfg["log_lines"] = max(20, int(cfg["log_lines"]))
+    except (TypeError, ValueError) as exc:
+        raise ConfigError("log_lines must be an integer") from exc
+    cfg["bridge_url"] = (
+        str(cfg.get("bridge_url") or "").strip().rstrip("/") or DEFAULTS["bridge_url"]
+    )
+    return cfg
+
+
 def load_config(path: Path) -> dict[str, Any]:
+    """Load the config file. An empty username is allowed so the GUI can be
+    used to fill it in (the engine stays idle until it is set)."""
     try:
         with path.open("r", encoding="utf-8") as fh:
             raw = json.load(fh)
@@ -70,53 +120,58 @@ def load_config(path: Path) -> dict[str, Any]:
         raise ConfigError(f"{path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise ConfigError(f"{path}: top-level JSON must be an object")
-    cfg = dict(DEFAULTS)
-    cfg.update(raw)
-    missing = [
-        k for k in ("listenbrainz_user",) if not str(cfg.get(k) or "").strip()
-    ]
-    if missing:
-        hint = ""
-        if "lastfm_user" in raw or "lastfm_api_key" in raw:
-            hint = " (old last.fm keys found; re-run setup.sh to migrate or edit by hand)"
-        raise ConfigError(f"{path}: fill in {', '.join(missing)}{hint}")
-    for key in ("poll_interval", "min_track_seconds", "lead_in_seconds"):
-        try:
-            value = float(cfg[key])
-        except (TypeError, ValueError) as exc:
-            raise ConfigError(f"{path}: {key} must be a number") from exc
-        if value <= 0:
-            raise ConfigError(f"{path}: {key} must be > 0")
-        cfg[key] = value
     try:
-        cfg["volume_percent"] = max(0, min(100, int(cfg["volume_percent"])))
-        cfg["log_lines"] = max(20, int(cfg["log_lines"]))
-    except (TypeError, ValueError) as exc:
-        raise ConfigError(f"{path}: volume_percent and log_lines must be integers") from exc
-    cfg["listenbrainz_user"] = str(cfg["listenbrainz_user"]).strip()
-    cfg["listenbrainz_token"] = str(cfg.get("listenbrainz_token") or "").strip()
-    cfg["bridge_url"] = (
-        str(cfg.get("bridge_url") or DEFAULTS["bridge_url"]).strip().rstrip("/")
-    )
-    if not cfg["bridge_url"]:
-        cfg["bridge_url"] = DEFAULTS["bridge_url"]
-    return cfg
+        return validate_config(raw, require_user=False)
+    except ConfigError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+
+
+def missing_user_hint(raw_path: Path) -> str:
+    try:
+        raw = json.loads(raw_path.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    if isinstance(raw, dict) and ("lastfm_user" in raw or "lastfm_api_key" in raw):
+        return " (old last.fm keys found; re-run setup.sh to migrate)"
+    return ""
+
+
+class LogRing:
+    """Bounded in-memory log with a sequence number so readers can fetch only
+    the lines they have not seen yet."""
+
+    def __init__(self, maxlen: int) -> None:
+        self.lines: deque[str] = deque(maxlen=maxlen)
+        self.lock = threading.Lock()
+        self.seq = 0
+
+    def append(self, line: str) -> None:
+        with self.lock:
+            self.lines.append(line)
+            self.seq += 1
+
+    def since(self, seq: int) -> tuple[int, list[str], bool]:
+        """Return (new_seq, lines, reset). reset=True means `lines` is the
+        whole buffer because the reader fell too far behind."""
+        with self.lock:
+            missing = self.seq - seq
+            if missing <= 0:
+                return self.seq, [], False
+            if missing > len(self.lines) or seq <= 0:
+                return self.seq, list(self.lines), True
+            return self.seq, list(self.lines)[-missing:], False
 
 
 class RingBufferHandler(logging.Handler):
-    def __init__(self, buf: deque[str], buf_lock: threading.Lock) -> None:
+    def __init__(self, ring: LogRing) -> None:
         super().__init__()
-        self.buf = buf
-        # Don't overwrite logging.Handler.lock: Handler.handle() holds that
-        # lock while calling emit(), and a second acquire of a plain Lock
-        # would deadlock on the very first log line.
-        self.buf_lock = buf_lock
+        # Keep our own lock in LogRing: logging.Handler.lock is held by
+        # Handler.handle() while emit() runs, so reusing it would deadlock.
+        self.ring = ring
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            msg = self.format(record)
-            with self.buf_lock:
-                self.buf.append(msg)
+            self.ring.append(self.format(record))
         except Exception:
             self.handleError(record)
 
@@ -128,7 +183,6 @@ class Snapshot:
     track: str = ""
     last_poll: float = 0.0
     recent: list[str] = field(default_factory=list)
-    lines: list[str] = field(default_factory=list)
 
 
 class ListenBrainzError(RuntimeError):
@@ -214,10 +268,15 @@ class BridgeClient:
     """Local HTTP server that the ghost-bridge Spicetify extension polls.
 
     Spotify's renderer has no Node.js `require`, so the extension cannot listen
-    on a port itself. The tray app listens on 127.0.0.1:9100, the extension
-    polls /poll every 200ms, executes playback commands with Spicetify.Player,
-    and posts results to /reply.
+    on a port itself. The tray app listens on 127.0.0.1:9100 and the extension
+    long-polls /poll: the request is held open until a command is queued (or
+    POLL_HOLD seconds pass), the extension runs it with Spicetify.Player and
+    posts the result to /reply. Idle traffic is one request per POLL_HOLD
+    seconds instead of several per second, and commands are delivered at once.
     """
+
+    POLL_HOLD = 20.0
+    CONNECTED_GRACE = 3.0
 
     def __init__(self, base_url: str, log: logging.Logger) -> None:
         self.base_url = base_url.rstrip("/")
@@ -235,6 +294,9 @@ class BridgeClient:
         self._results: dict[int, dict[str, Any]] = {}
         self._next_id = 1
         self._last_poll = 0.0
+        self._waiting = 0  # long-poll requests currently held open
+        self._generation = 0  # bumped by cancel_pending()
+        self._closing = False
         self._server: Any = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -248,13 +310,26 @@ class BridgeClient:
             bridge = self
 
             class Handler(BaseHTTPRequestHandler):
+                # Keep-alive: the extension reuses one connection instead of
+                # opening a new socket (and server thread) for every request.
+                protocol_version = "HTTP/1.1"
+
+                def setup(self) -> None:
+                    super().setup()
+                    # Headers and body are separate small writes; without this,
+                    # Nagle + delayed ACK adds ~40 ms to every kept-alive reply.
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
+
                 def _cors(self) -> None:
                     self.send_header("Access-Control-Allow-Origin", "*")
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                     self.send_header("Access-Control-Allow-Headers", "Content-Type")
                     self.send_header("Access-Control-Allow-Private-Network", "true")
 
-                def _json(self, code: int, obj: dict[str, Any]) -> None:
+                def _json(self, code: int, obj: dict[str, Any]) -> bool:
                     body = json.dumps(obj).encode("utf-8")
                     try:
                         self.send_response(code)
@@ -264,18 +339,48 @@ class BridgeClient:
                         self._cors()
                         self.end_headers()
                         self.wfile.write(body)
+                        self.wfile.flush()
+                        return True
                     except OSError:
-                        pass
+                        self.close_connection = True
+                        return False
+
+                def _peer_alive(self) -> bool:
+                    """False once the extension has hung up (e.g. Spotify quit),
+                    so a held poll never swallows a command for a dead socket."""
+                    try:
+                        readable, _, _ = select.select([self.connection], [], [], 0)
+                        if not readable:
+                            return True
+                        return bool(self.connection.recv(1, socket.MSG_PEEK))
+                    except (OSError, ValueError):
+                        return False
 
                 def do_OPTIONS(self) -> None:  # noqa: N802
                     self.send_response(204)
+                    self.send_header("Content-Length", "0")
                     self._cors()
                     self.end_headers()
 
                 def do_GET(self) -> None:  # noqa: N802
-                    path = urllib.parse.urlparse(self.path).path
+                    parsed = urllib.parse.urlparse(self.path)
+                    path = parsed.path
                     if path == "/poll":
-                        self._json(200, bridge._pop_command())
+                        # ?wait=0 (or an old extension build) still works: it
+                        # simply gets an answer after at most POLL_HOLD seconds.
+                        hold = bridge.POLL_HOLD
+                        query = urllib.parse.parse_qs(parsed.query)
+                        if query.get("wait"):
+                            try:
+                                hold = max(0.0, min(bridge.POLL_HOLD, float(query["wait"][0])))
+                            except ValueError:
+                                pass
+                        cmd = bridge._pop_command(hold, self._peer_alive)
+                        if cmd is None:
+                            self.close_connection = True
+                            return
+                        if not self._json(200, cmd) and cmd.get("id"):
+                            bridge._requeue(cmd)
                     elif path == "/show":
                         if bridge.on_show is not None:
                             try:
@@ -296,18 +401,21 @@ class BridgeClient:
 
                 def do_POST(self) -> None:  # noqa: N802
                     path = urllib.parse.urlparse(self.path).path
+                    try:
+                        length = int(self.headers.get("Content-Length") or 0)
+                    except ValueError:
+                        length = -1
+                    if length < 0 or length > 1_000_000:
+                        self.close_connection = True
+                        self._json(400, {"error": "bad body"})
+                        return
+                    # Always drain the body so a kept-alive connection stays in sync.
+                    raw = self.rfile.read(length) if length else b""
                     if path != "/reply":
                         self._json(404, {"error": "not found"})
                         return
                     try:
-                        length = int(self.headers.get("Content-Length") or 0)
-                    except ValueError:
-                        length = 0
-                    if length <= 0 or length > 1_000_000:
-                        self._json(400, {"error": "bad body"})
-                        return
-                    try:
-                        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                        payload = json.loads(raw.decode("utf-8"))
                     except (ValueError, UnicodeDecodeError):
                         self._json(400, {"error": "bad json"})
                         return
@@ -331,8 +439,13 @@ class BridgeClient:
                 raise BridgeError(
                     f"cannot listen on {self.host}:{self.port}: {exc}"
                 ) from exc
+            with self._cond:
+                self._closing = False
             self._thread = threading.Thread(
-                target=self._server.serve_forever, name="bridge-http", daemon=True
+                target=self._server.serve_forever,
+                kwargs={"poll_interval": 0.5},
+                name="bridge-http",
+                daemon=True,
             )
             self._thread.start()
 
@@ -340,6 +453,9 @@ class BridgeClient:
         with self._lock:
             server = self._server
             self._server = None
+        with self._cond:
+            self._closing = True  # releases held long-polls
+            self._cond.notify_all()
         if server is not None:
             try:
                 server.shutdown()
@@ -347,20 +463,54 @@ class BridgeClient:
             except Exception:
                 pass
 
+    def cancel_pending(self) -> None:
+        """Abort commands that are currently waiting (used on quit so the
+        engine thread is free to send the final pause right away)."""
+        with self._cond:
+            self._generation += 1
+            self._cond.notify_all()
+
+    def _connected_locked(self) -> bool:
+        return self._waiting > 0 or time.time() - self._last_poll <= self.CONNECTED_GRACE
+
     def extension_connected(self) -> bool:
         with self._cond:
-            return time.time() - self._last_poll <= 3.0
+            return self._connected_locked()
 
-    def _pop_command(self) -> dict[str, Any]:
+    def _pop_command(
+        self, hold: float, alive: Callable[[], bool]
+    ) -> dict[str, Any] | None:
+        """Wait up to `hold` seconds for a command. Returns {"id": 0} when
+        there is nothing to do, or None if the poller hung up."""
+        deadline = time.time() + hold
         with self._cond:
+            self._waiting += 1
             self._last_poll = time.time()
-            if not self._queue:
+            self._cond.notify_all()  # wake commands waiting for a connection
+            try:
+                while not self._queue and not self._closing:
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        break
+                    self._cond.wait(min(remaining, 1.0))
+                    if not self._queue and not alive():
+                        return None
+                if not self._queue or self._closing:
+                    return {"id": 0}
+                if not alive():
+                    return None  # leave the command for a live poller
+                cmd = self._queue.popleft()
+                self._inflight[cmd["id"]] = cmd
+                return cmd
+            finally:
+                self._waiting -= 1
+                self._last_poll = time.time()
+
+    def _requeue(self, cmd: dict[str, Any]) -> None:
+        with self._cond:
+            if self._inflight.pop(cmd["id"], None) is not None:
+                self._queue.appendleft(cmd)
                 self._cond.notify_all()
-                return {"id": 0}
-            cmd = self._queue.popleft()
-            self._inflight[cmd["id"]] = cmd
-            self._cond.notify_all()
-            return cmd
 
     def _store_reply(self, payload: Any) -> None:
         if not isinstance(payload, dict):
@@ -380,22 +530,33 @@ class BridgeClient:
     ) -> dict[str, Any]:
         self.start()
         deadline = time.time() + timeout
+        # Don't burn the whole timeout waiting for an extension that is not there.
+        connect_deadline = min(deadline, time.time() + self.CONNECTED_GRACE + 1.0)
+        cancelled = False
+        result: dict[str, Any] | None = None
         with self._cond:
-            if time.time() - self._last_poll > 3.0:
-                while time.time() - self._last_poll > 3.0:
-                    remaining = deadline - time.time()
-                    if remaining <= 0:
-                        raise BridgeError(
-                            f"ghost-bridge extension is not connected at {self.base_url}; "
-                            "install/enable ghost-bridge.js in Spicetify, restart Spotify, "
-                            "then restart ghost-tray.service"
-                        )
-                    self._cond.wait(min(remaining, 0.5))
+            generation = self._generation
+            while not self._connected_locked():
+                remaining = connect_deadline - time.time()
+                if remaining <= 0 or self._generation != generation:
+                    break
+                self._cond.wait(min(remaining, 0.5))
+            if self._generation != generation:
+                raise BridgeError(f"ghost-bridge command {name} cancelled")
+            if not self._connected_locked():
+                raise BridgeError(
+                    f"ghost-bridge extension is not connected at {self.base_url}; "
+                    "install/enable ghost-bridge.js in Spicetify, restart Spotify, "
+                    "then restart ghost-tray.service"
+                )
             cid = self._next_id
             self._next_id += 1
             self._queue.append({"id": cid, "cmd": name, "params": params or {}})
             self._cond.notify_all()
             while cid not in self._results:
+                if self._generation != generation:
+                    cancelled = True
+                    break
                 remaining = deadline - time.time()
                 if remaining <= 0:
                     break
@@ -405,6 +566,8 @@ class BridgeClient:
                 self._queue = deque(c for c in self._queue if c["id"] != cid)
                 self._inflight.pop(cid, None)
         if result is None:
+            if cancelled:
+                raise BridgeError(f"ghost-bridge command {name} cancelled")
             raise BridgeError(f"ghost-bridge command {name} timed out after {timeout:.0f}s")
         if not result.get("ok"):
             raise BridgeError(
@@ -464,19 +627,19 @@ class BridgeClient:
 
 
 class Engine:
+    NEED_USER = "set your ListenBrainz username in Settings to start mirroring"
+
     def __init__(
         self,
         config: dict[str, Any],
         config_file: Path,
         log: logging.Logger,
-        log_buffer: deque[str],
-        buffer_lock: threading.Lock,
+        log_ring: LogRing,
     ) -> None:
         self.cfg = config
         self.config_file = config_file
         self.log = log
-        self.log_buffer = log_buffer
-        self.buffer_lock = buffer_lock
+        self.log_ring = log_ring
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self._wake = threading.Event()
@@ -487,6 +650,7 @@ class Engine:
         self._current_key: str | None = None
         self._skipped_key: str | None = None
         self._client_active = False
+        self._applied_volume: int | None = None
         self._on_change: list[Callable[[], None]] = []
         self._recent: list[str] = []
         self._recent_fetched = 0.0
@@ -495,7 +659,7 @@ class Engine:
         self._search_error: str | None = None
         self._play_error: str | None = None
         self.http = requests.Session()
-        self.http.headers.update({"User-Agent": "ghost-tray/0.1"})
+        self.http.headers.update({"User-Agent": "ghost-tray/1.0"})
         self.listenbrainz = ListenBrainzClient(
             str(config["listenbrainz_user"]),
             str(config.get("listenbrainz_token") or ""),
@@ -525,6 +689,10 @@ class Engine:
     def _set_state(self, state: str, track: str | None = None) -> None:
         changed = False
         with self.lock:
+            # While paused by the user the displayed state stays "paused", even
+            # if an in-flight tick finishes with another result.
+            if self._paused and state != "paused":
+                state = "paused"
             if state != self._state:
                 self._state = state
                 changed = True
@@ -541,21 +709,13 @@ class Engine:
 
     def snapshot(self) -> Snapshot:
         with self.lock:
-            state = self._state
-            paused = self._paused
-            track = self._track
-            last_poll = self._last_poll
-            recent = list(self._recent)
-        with self.buffer_lock:
-            lines = list(self.log_buffer)
-        return Snapshot(
-            state=state,
-            paused=paused,
-            track=track,
-            last_poll=last_poll,
-            recent=recent,
-            lines=lines,
-        )
+            return Snapshot(
+                state=self._state,
+                paused=self._paused,
+                track=self._track,
+                last_poll=self._last_poll,
+                recent=list(self._recent),
+            )
 
     def _pause_client(self) -> None:
         try:
@@ -578,55 +738,37 @@ class Engine:
         self._set_state("idle", track="")
 
     def set_paused(self, paused: bool) -> None:
+        """Called from the GUI/tray threads. Never talks to the bridge itself
+        (that could block the UI for seconds); the engine thread does it."""
         with self.lock:
             if self._paused == paused:
                 return
             self._paused = paused
-            active = self._client_active
+            if not paused:
+                self._current_key = None
+                self._skipped_key = None
         if paused:
-            if active:
-                self._pause_client()
             self._set_state("paused")
             self.log.info("mirror paused by user")
         else:
-            with self.lock:
-                self._current_key = None
-                self._skipped_key = None
             self._set_state("idle", track="")
             self.log.info("mirror resumed by user")
+        self._wake.set()
 
     def apply_settings(self, updates: dict[str, Any]) -> None:
         """Validate, write and live-apply settings edited from the GUI."""
         with self.lock:
-            cfg = dict(self.cfg)
-            cfg.update(updates)
-            cfg["listenbrainz_user"] = str(cfg.get("listenbrainz_user") or "").strip()
-            cfg["listenbrainz_token"] = str(cfg.get("listenbrainz_token") or "").strip()
-            if not cfg["listenbrainz_user"]:
-                raise ConfigError("ListenBrainz username is required")
-            for key in ("poll_interval", "min_track_seconds", "lead_in_seconds"):
-                try:
-                    value = float(cfg[key])
-                except (TypeError, ValueError) as exc:
-                    raise ConfigError(f"{key} must be a number") from exc
-                if value <= 0:
-                    raise ConfigError(f"{key} must be > 0")
-                cfg[key] = value
-            try:
-                cfg["volume_percent"] = max(
-                    0, min(100, int(cfg.get("volume_percent", 0)))
-                )
-            except (TypeError, ValueError) as exc:
-                raise ConfigError("volume_percent must be an integer") from exc
+            merged = dict(self.cfg)
+        merged.update(updates)
+        cfg = validate_config(merged, require_user=True)
 
         cfg_file = self.config_file
         tmp = cfg_file.with_name(cfg_file.name + ".tmp")
         try:
-            tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-            try:
-                os.chmod(tmp, 0o600)
-            except OSError:
-                pass
+            # Create the temp file 0600 up front: it may contain the token.
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(cfg, indent=2) + "\n")
             tmp.replace(cfg_file)
         except OSError as exc:
             try:
@@ -636,19 +778,28 @@ class Engine:
             raise ConfigError(f"could not save {cfg_file}: {exc}") from exc
 
         with self.lock:
+            old = self.cfg
             self.cfg = cfg
-            self.listenbrainz = ListenBrainzClient(
-                cfg["listenbrainz_user"], cfg["listenbrainz_token"], self.http
+            account_changed = (
+                cfg["listenbrainz_user"] != old.get("listenbrainz_user")
+                or cfg["listenbrainz_token"] != old.get("listenbrainz_token")
             )
+            if account_changed:
+                self.listenbrainz = ListenBrainzClient(
+                    cfg["listenbrainz_user"], cfg["listenbrainz_token"], self.http
+                )
+                self._current_key = None
+                self._recent_fetched = 0.0
+                self._listenbrainz_error = None
+                self._recent_error = None
             self.poll_interval = float(cfg["poll_interval"])
             self.min_track_ms = int(float(cfg["min_track_seconds"]) * 1000)
             self.lead_in_ms = int(float(cfg["lead_in_seconds"]) * 1000)
             self.volume = int(cfg["volume_percent"])
-            self._current_key = None
+            # Keep the current track playing; only re-check skipped tracks
+            # (the skip threshold may have changed). Volume is re-applied by
+            # the engine thread on its next tick.
             self._skipped_key = None
-            self._recent_fetched = 0.0
-            self._listenbrainz_error = None
-            self._recent_error = None
             self._search_error = None
             self._play_error = None
         self._wake.set()
@@ -679,12 +830,33 @@ class Engine:
         if changed:
             self._notify()
 
+    def _fail(self, label: str) -> None:
+        """Error path after a bridge failure: silence Spotify if we may have
+        started it (unless we are quitting; shutdown pauses it anyway)."""
+        with self.lock:
+            active = self._client_active
+            self._current_key = None
+        if active and not self.stop_event.is_set():
+            self._pause_client()
+        self._set_state("error", track=label)
+
     def _tick(self) -> None:
         with self.lock:
-            if self._paused:
-                return
+            paused = self._paused
+            active = self._client_active
+        if paused:
+            if active:
+                self._pause_client()
+            return
+        client = self.listenbrainz
+        if not client.user:
+            if self._listenbrainz_error != self.NEED_USER:
+                self.log.warning("%s", self.NEED_USER)
+                self._listenbrainz_error = self.NEED_USER
+            self._set_state("error", track="")
+            return
         try:
-            info = self.listenbrainz.now_playing()
+            info = client.now_playing()
         except ListenBrainzError as exc:
             msg = str(exc)
             if msg != self._listenbrainz_error:
@@ -700,10 +872,21 @@ class Engine:
             return
         key = ListenBrainzClient.track_key(info)
         with self.lock:
-            if key == self._current_key and self._state == "mirroring":
-                return
-            if key == self._skipped_key:
-                return
+            same_track = key == self._current_key and self._state == "mirroring"
+            skipped = key == self._skipped_key
+            volume_stale = self._applied_volume != self.volume
+            volume = self.volume
+        if same_track:
+            if volume_stale:
+                try:
+                    self.bridge.set_volume(volume)
+                    with self.lock:
+                        self._applied_volume = volume
+                except BridgeError as exc:
+                    self.log.info("volume update failed: %s", exc)
+            return
+        if skipped:
+            return
         label = f"{info['artist']} — {info['name']}"
         try:
             resolved = self.bridge.search_track(info["name"], info["artist"])
@@ -712,11 +895,7 @@ class Engine:
             if msg != self._search_error:
                 self.log.warning("%s", msg)
                 self._search_error = msg
-            with self.lock:
-                active = self._client_active
-            if active:
-                self._pause_client()
-            self._set_state("error", track=label)
+            self._fail(label)
             return
         except Exception as exc:
             msg = f"search failed for {label}: {exc}"
@@ -744,27 +923,35 @@ class Engine:
                 self.min_track_ms // 1000,
             )
             return
+        with self.lock:
+            if self._paused or self.stop_event.is_set():
+                return  # user paused/quit while we were searching
+            # Mark active before sending play: if the command is delivered but
+            # its reply is lost or late, we still pause Spotify later.
+            self._client_active = True
+            volume = self.volume
+            lead_in_ms = self.lead_in_ms
         try:
-            self.bridge.set_volume(self.volume)
-            self.bridge.play(resolved["uri"], self.lead_in_ms)
+            self.bridge.set_volume(volume)
+            with self.lock:
+                self._applied_volume = volume
+            self.bridge.play(resolved["uri"], lead_in_ms)
         except Exception as exc:
             msg = f"play failed for {label}: {exc}"
             if msg != self._play_error:
                 self.log.warning("%s", msg)
                 self._play_error = msg
-            with self.lock:
-                active = self._client_active
-            if active:
-                self._pause_client()
-            self._set_state("error", track=label)
+            self._fail(label)
             return
         self._play_error = None
         with self.lock:
             self._current_key = key
             self._skipped_key = None
-            self._client_active = True
+            paused = self._paused
         self.log.info("playing %s (match %.2f)", label, float(resolved.get("score") or 0.0))
         self._set_state("mirroring", track=label)
+        if paused:
+            self._wake.set()  # paused mid-play: next loop pauses Spotify at once
 
     def run(self) -> None:
         self.log.info(
@@ -788,12 +975,15 @@ class Engine:
                 self._tick()
             except Exception as exc:
                 self.log.exception("unexpected tick failure: %s", exc)
+            if self.stop_event.is_set():
+                break
             self._wake.wait(self.poll_interval)
             self._wake.clear()
         self._shutdown()
 
     def request_stop(self) -> None:
         self.stop_event.set()
+        self.bridge.cancel_pending()
         self._wake.set()
 
     def _shutdown(self) -> None:
@@ -838,13 +1028,15 @@ class Tray:
         self.icon: Any = None
         self._last_color: str | None = None
         self._last_title: str | None = None
+        self._last_paused: bool | None = None
 
     def _menu(self) -> Any:
         pystray = self.pystray
-        paused = self.engine.paused
         return pystray.Menu(
             pystray.MenuItem("Open window", self._show_status, default=True),
-            pystray.MenuItem("Resume" if paused else "Pause", self._toggle),
+            pystray.MenuItem(
+                lambda item: "Resume" if self.engine.paused else "Pause", self._toggle
+            ),
             pystray.MenuItem("Quit", self._quit),
         )
 
@@ -864,16 +1056,18 @@ class Tray:
             return
         try:
             snap = self.engine.snapshot()
-            color = STATE_COLORS.get(snap.state, STATE_COLORS["idle"])
-            title = f"ghost-tray — {snap.state}" + (f" · {snap.track}" if snap.track else "")
+            state = "paused" if snap.paused else snap.state
+            color = STATE_COLORS.get(state, STATE_COLORS["idle"])
+            title = f"ghost-tray — {state}" + (f" · {snap.track}" if snap.track else "")
             if color != self._last_color:
                 icon.icon = make_icon_image(color)
                 self._last_color = color
             if title != self._last_title:
                 icon.title = title
                 self._last_title = title
-            icon.menu = self._menu()
-            icon.update_menu()
+            if snap.paused != self._last_paused:
+                self._last_paused = snap.paused
+                icon.update_menu()
         except Exception:
             pass
 
@@ -921,7 +1115,8 @@ class StatusWindow:
         self.log = log
         self.holder = holder
         self.on_quit: Callable[[], None] | None = None
-        self._lines: list[str] = []
+        self._log_seq = 0
+        self._shown: dict[str, Any] = {}
         self._build()
 
     def _button(self, parent: tk.Misc, text: str, command: Callable[[], None], accent: bool = False) -> tk.Button:
@@ -1175,49 +1370,19 @@ class StatusWindow:
 
     def _save_settings(self) -> None:
         try:
-            user = self.var_user.get().strip()
-            if not user:
-                raise ValueError("ListenBrainz username is required.")
-            token = self.var_token.get().strip()
-            try:
-                poll = float(self.var_poll.get().strip())
-            except ValueError:
-                raise ValueError("Poll interval must be a number.") from None
-            if poll <= 0:
-                raise ValueError("Poll interval must be greater than 0.")
-            try:
-                min_seconds = float(self.var_min.get().strip())
-            except ValueError:
-                raise ValueError("Skip-under value must be a number.") from None
-            if min_seconds <= 0:
-                raise ValueError("Skip-under value must be greater than 0.")
-            try:
-                lead = float(self.var_lead.get().strip())
-            except ValueError:
-                raise ValueError("Start position must be a number.") from None
-            if lead <= 0:
-                raise ValueError("Start position must be greater than 0.")
-            try:
-                volume = int(self.var_volume.get().strip())
-            except ValueError:
-                raise ValueError("Volume must be a whole number from 0 to 100.") from None
-            if not 0 <= volume <= 100:
-                raise ValueError("Volume must be between 0 and 100.")
-        except ValueError as exc:
-            messagebox.showerror("ghost-tray settings", str(exc), parent=self.root)
-            return
-
-        try:
             self.engine.apply_settings(
                 {
-                    "listenbrainz_user": user,
-                    "listenbrainz_token": token,
-                    "poll_interval": poll,
-                    "min_track_seconds": min_seconds,
-                    "lead_in_seconds": lead,
-                    "volume_percent": volume,
+                    "listenbrainz_user": self.var_user.get(),
+                    "listenbrainz_token": self.var_token.get(),
+                    "poll_interval": self.var_poll.get(),
+                    "min_track_seconds": self.var_min.get(),
+                    "lead_in_seconds": self.var_lead.get(),
+                    "volume_percent": self.var_volume.get(),
                 }
             )
+        except ConfigError as exc:
+            messagebox.showerror("ghost-tray settings", f"{exc}.", parent=self.root)
+            return
         except Exception as exc:
             messagebox.showerror(
                 "ghost-tray settings",
@@ -1252,48 +1417,74 @@ class StatusWindow:
             if self.holder.get("show"):
                 self.holder["show"] = False
                 self.show()
-            self.refresh_now()
+            elif self.root.state() != "withdrawn":
+                self.refresh_now()
+        except tk.TclError:
+            return
         finally:
             try:
                 self.root.after(250, self._poll)
             except tk.TclError:
                 pass
 
+    def _set(self, key: str, widget: tk.Widget, **options: Any) -> None:
+        value = tuple(sorted(options.items()))
+        if self._shown.get(key) != value:
+            self._shown[key] = value
+            widget.configure(**options)
+
     def refresh_now(self) -> None:
         snap = self.engine.snapshot()
         state = "paused" if snap.paused else snap.state
-        self.state_label.configure(
-            text=f"State: {state}", fg=STATE_COLORS.get(state, self.TEXT)
+        self._set(
+            "state",
+            self.state_label,
+            text=f"State: {state}",
+            fg=STATE_COLORS.get(state, self.TEXT),
         )
-        self.track_label.configure(text=f"Now: {snap.track or '—'}")
+        self._set("track", self.track_label, text=f"Now: {snap.track or '—'}")
         recent_text = " · ".join(snap.recent[:5]) if snap.recent else "—"
-        self.recent_label.configure(text=f"Recent: {recent_text}")
+        self._set("recent", self.recent_label, text=f"Recent: {recent_text}")
         if snap.last_poll:
             stamp = time.strftime("%H:%M:%S", time.localtime(snap.last_poll))
-            self.poll_label.configure(text=f"Last poll: {stamp}")
+            self._set("poll", self.poll_label, text=f"Last poll: {stamp}")
         else:
-            self.poll_label.configure(text="Last poll: —")
-        self.toggle_button.configure(text="Resume" if snap.paused else "Pause")
-        if snap.lines != self._lines:
-            self._lines = list(snap.lines)
-            self.log_box.configure(state="normal")
-            self.log_box.delete("1.0", "end")
-            if self._lines:
-                self.log_box.insert("end", "\n".join(self._lines) + "\n")
-            self.log_box.see("end")
-            self.log_box.configure(state="disabled")
+            self._set("poll", self.poll_label, text="Last poll: —")
+        self._set("toggle", self.toggle_button, text="Resume" if snap.paused else "Pause")
+        self._refresh_log()
+
+    def _refresh_log(self) -> None:
+        ring = self.engine.log_ring
+        seq, lines, reset = ring.since(self._log_seq)
+        if seq == self._log_seq:
+            return
+        self._log_seq = seq
+        box = self.log_box
+        at_bottom = box.yview()[1] >= 0.999
+        box.configure(state="normal")
+        if reset:
+            box.delete("1.0", "end")
+        if lines:
+            box.insert("end", "\n".join(lines) + "\n")
+        # Trim from the top so the widget never holds more than the ring.
+        excess = int(box.index("end-1c").split(".")[0]) - 1 - (ring.lines.maxlen or 0)
+        if excess > 0:
+            box.delete("1.0", f"{excess + 1}.0")
+        box.configure(state="disabled")
+        if at_bottom or reset:
+            box.see("end")
 
 
 def run_app(
     cfg: dict[str, Any],
     cfg_file: Path,
     log: logging.Logger,
-    buf: deque[str],
-    buf_lock: threading.Lock,
+    ring: LogRing,
 ) -> int:
-    engine = Engine(cfg, cfg_file, log, buf, buf_lock)
+    engine = Engine(cfg, cfg_file, log, ring)
     holder: dict[str, Any] = {
-        "show": False,
+        # No username yet: open the window so it can be entered in Settings.
+        "show": not cfg["listenbrainz_user"],
         "quit": False,
         "fallback": False,
         "can_hide": False,
@@ -1370,7 +1561,8 @@ def run_app(
         tray = holder.get("tray")
         if tray is not None:
             tray.stop()
-        engine_thread.join(timeout=8.0)
+        # Long enough for an in-flight ListenBrainz request plus the final pause.
+        engine_thread.join(timeout=15.0)
     return 0
 
 
@@ -1409,16 +1601,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ghost-tray: config error: {exc}", file=sys.stderr)
         return 2
 
-    buf: deque[str] = deque(maxlen=int(cfg["log_lines"]))
-    buf_lock = threading.Lock()
+    ring = LogRing(int(cfg["log_lines"]))
     log = logging.getLogger("ghost-tray")
     log.setLevel(logging.INFO)
     log.propagate = False
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%H:%M:%S")
 
-    ring = RingBufferHandler(buf, buf_lock)
-    ring.setFormatter(fmt)
-    log.addHandler(ring)
+    ring_handler = RingBufferHandler(ring)
+    ring_handler.setFormatter(fmt)
+    log.addHandler(ring_handler)
 
     try:
         file_handler = logging.handlers.RotatingFileHandler(
@@ -1433,7 +1624,13 @@ def main(argv: list[str] | None = None) -> int:
     stream.setFormatter(fmt)
     log.addHandler(stream)
     log.info("ghost-tray starting; config=%s", cfg_file)
-    return run_app(cfg, cfg_file, log, buf, buf_lock)
+    if not cfg["listenbrainz_user"]:
+        log.warning(
+            "listenbrainz_user is empty in %s%s; opening the window so you can set it",
+            cfg_file,
+            missing_user_hint(cfg_file),
+        )
+    return run_app(cfg, cfg_file, log, ring)
 
 
 if __name__ == "__main__":

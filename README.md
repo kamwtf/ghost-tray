@@ -89,7 +89,7 @@ Music app  ──▶  ListenBrainz  ──▶  ghost-tray  ◀──▶  127.0.0
 
 1. **ListenBrainz** tells ghost-tray what you are playing now, plus a few recent listens to cover track changes.
 2. **ghost-tray** finds a matching track in Spotify using Spotify's internal `searchTracks` GraphQL query, sent to the extension.
-3. **ghost-bridge.js** receives commands when it polls `/poll`, calls `Spicetify.Player.playUri` / `seek` / `pause`, and reports results back to `/reply`.
+3. **ghost-bridge.js** long-polls `/poll` (the request waits until there is a command, so it is idle between tracks), calls `Spicetify.Player.playUri` / `seek` / `pause`, and reports results back to `/reply`.
 4. When no music is playing on ListenBrainz for a while, ghost-tray pauses the active Spotify client.
 
 ## Configuration
@@ -101,9 +101,9 @@ Config lives at `~/.config/ghost-tray/config.json` and can be edited there or li
 | `listenbrainz_user` | — | ListenBrainz username (required) |
 | `listenbrainz_token` | `""` | Optional ListenBrainz user token |
 | `bridge_url` | `http://127.0.0.1:9100` | Local address shared with `ghost-bridge.js` |
-| `poll_interval` | `5` | Seconds between ListenBrainz polls |
-| `min_track_seconds` | `10` | Skip Spotify tracks shorter than this |
-| `lead_in_seconds` | `2` | Start position inside the mirrored track |
+| `poll_interval` | `5` | Seconds between ListenBrainz polls (minimum 1) |
+| `min_track_seconds` | `10` | Skip Spotify tracks shorter than this (0 = never skip) |
+| `lead_in_seconds` | `2` | Start position inside the mirrored track (0 = from the start) |
 | `volume_percent` | `0` | Spotify volume while mirroring (0 = silent) |
 | `log_lines` | `200` | Log lines kept in the status window |
 
