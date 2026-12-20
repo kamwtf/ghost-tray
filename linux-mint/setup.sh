@@ -329,6 +329,55 @@ fi
 "$APP_DIR/venv/bin/python" -c 'import tkinter' \
   || die "tkinter missing; install: sudo apt-get install -y python3-tk"
 
+# ---------------------------------------------------------------- 6b. app menu launcher
+# A .desktop entry so ghost-tray shows up in the desktop's app menu. Launching
+# it while the service runs just opens the running app's window.
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+DESKTOP_FILE="$DATA_HOME/applications/ghost-tray.desktop"
+ICON_DIR="$DATA_HOME/icons/hicolor"
+install -d "$DATA_HOME/applications"
+ICON="audio-x-generic"
+if "$APP_DIR/venv/bin/python" - "$APP_DIR" "$ICON_DIR" <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from ghost_tray import glass
+
+for size in (48, 64, 128, 256):
+    out = Path(sys.argv[2]) / f"{size}x{size}" / "apps"
+    out.mkdir(parents=True, exist_ok=True)
+    glass.glass(
+        size, size, max(10, size * 22 // 100), glass.ghost, bg=None, base="#141414"
+    ).save(out / "ghost-tray.png")
+PY
+then
+  # Absolute path: ~/.local/share/icons/hicolor usually has no index.theme,
+  # so a bare icon name is not always found there.
+  ICON="$ICON_DIR/256x256/apps/ghost-tray.png"
+else
+  warn "could not draw the menu icon; using a generic audio icon"
+fi
+cat >"$DESKTOP_FILE" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=ghost-tray
+GenericName=ListenBrainz to Spotify mirror
+Comment=Silently mirror what you play on ListenBrainz in Spotify
+Exec="$APP_DIR/venv/bin/python" -m ghost_tray
+Path=$APP_DIR
+Icon=$ICON
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=spotify;listenbrainz;mirror;music;scrobble;
+StartupNotify=false
+DESKTOP
+chmod 644 "$DESKTOP_FILE"
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true
+fi
+say "added ghost-tray to the app menu ($DESKTOP_FILE)"
+
 # ---------------------------------------------------------------- 7. config
 write_config_template() {
   cat >"$CFG_FILE" <<'JSON'
