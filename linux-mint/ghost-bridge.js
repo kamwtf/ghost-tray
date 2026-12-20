@@ -15,23 +15,66 @@
 // limit. The hash below is replaced with the current one by setup.sh; if
 // Spotify updates and search stops matching, rerun setup.sh or reinstall.
 
-(function () {
+(async function () {
   const BASE = "http://127.0.0.1:9100";
-  const POLL_MS = 200;
+  // /poll is a long-poll: ghost-tray holds it open until it has a command, so
+  // the extension is idle between commands. RETRY_MS is only the back-off
+  // after an error, or after a quick empty answer from an older ghost-tray.
+  const POLL_WAIT_S = 20;
+  const RETRY_MS = 1000;
+  const MIN_GAP_MS = 200;
   const MAX_RESULTS = 8;
 
   // Current Spotify 1.2.63 (xpui-routes-search.js). setup.sh refreshes this.
   const DEFAULT_SEARCH_TRACKS_HASH =
     "bc1ca2fcd0ba1013a0fc88e6cc4f190af501851e3dafd3e1ef85840297694428";
 
-  if (typeof Spicetify === "undefined" || !Spicetify.Player) {
-    console.error("ghost-bridge: Spicetify.Player unavailable");
-    return;
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  // Extensions can load before Spicetify has finished initialising; wait for
+  // the APIs instead of giving up for the whole Spotify session.
+  for (let i = 0; ; i++) {
+    if (
+      typeof Spicetify !== "undefined" &&
+      Spicetify.Player &&
+      typeof Spicetify.Player.playUri === "function" &&
+      Spicetify.GraphQL &&
+      typeof Spicetify.GraphQL.Request === "function"
+    ) {
+      break;
+    }
+    if (i === 300) {
+      console.warn("ghost-bridge: still waiting for Spicetify.Player / Spicetify.GraphQL");
+    }
+    await sleep(i < 300 ? 100 : 1000);
+  }
+
+  // Album cover closest to 300 px (shown at 84 px, sharp on HiDPI too).
+  function pickImage(sources) {
+    let best = null;
+    for (const s of sources || []) {
+      if (!s || !s.url) continue;
+      const w = Number(s.width) || 300;
+      if (!best || Math.abs(w - 300) < Math.abs(best.w - 300)) best = { url: s.url, w };
+    }
+    return best ? best.url : "";
+  }
+
+  function imageUrl(uri) {
+    // "spotify:image:<id>" -> https://i.scdn.co/image/<id>
+    if (typeof uri !== "string") return "";
+    if (uri.startsWith("https://")) return uri;
+    return uri.startsWith("spotify:image:")
+      ? "https://i.scdn.co/image/" + uri.slice("spotify:image:".length)
+      : "";
   }
 
   function trackFromSearch(entry) {
     const t = entry && entry.item && entry.item.data;
     if (!t || !t.uri) return null;
+    const album = t.albumOfTrack || {};
     return {
       uri: t.uri,
       name: t.name || "",
@@ -41,6 +84,7 @@
         .join(", "),
       duration_ms:
         Number(t.duration && t.duration.totalMilliseconds) || 0,
+      image: pickImage(album.coverArt && album.coverArt.sources),
     };
   }
 
@@ -79,10 +123,6 @@
       progress,
       duration: Number(dur.milliseconds || item.duration_ms || 0),
     };
-  }
-
-  function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   function searchTracks(searchTerm, limit) {
@@ -140,16 +180,20 @@
           console.error("ghost-bridge: seek failed", err);
         }
       }
-      return { ok: true, data: { uri } };
+      // Fallback cover for the window if search had none.
+      let image = "";
+      try {
+        const item = (Spicetify.Player.data || {}).item || {};
+        const meta = item.metadata || {};
+        if (item.uri === uri) image = imageUrl(meta.image_large_url || meta.image_url);
+      } catch (err) {
+        image = "";
+      }
+      return { ok: true, data: { uri, image } };
     }
 
     if (cmd.cmd === "pause") {
       Spicetify.Player.pause();
-      return { ok: true, data: {} };
-    }
-
-    if (cmd.cmd === "resume") {
-      Spicetify.Player.play();
       return { ok: true, data: {} };
     }
 
@@ -169,11 +213,25 @@
   let connected = false;
   let stopped = false;
 
-  async function pollLoop() {
-    if (stopped) return;
+  async function sendReply(reply) {
     try {
-      const res = await fetch(BASE + "/poll", { cache: "no-store" });
-      if (res.ok) {
+      await fetch(BASE + "/reply", {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=UTF-8" },
+        body: JSON.stringify(reply),
+      });
+    } catch (err) {
+      console.error("ghost-bridge: reply failed", err);
+    }
+  }
+
+  async function pollLoop() {
+    while (!stopped) {
+      const started = Date.now();
+      let delay = 0;
+      try {
+        const res = await fetch(BASE + "/poll?wait=" + POLL_WAIT_S, { cache: "no-store" });
+        if (!res.ok) throw new Error("HTTP " + res.status);
         if (!connected) {
           connected = true;
           console.log("ghost-bridge: connected to ghost-tray on " + BASE);
@@ -190,27 +248,25 @@
             };
           }
           reply.id = cmd.id;
-          try {
-            await fetch(BASE + "/reply", {
-              method: "POST",
-              headers: { "Content-Type": "text/plain;charset=UTF-8" },
-              body: JSON.stringify(reply),
-            });
-          } catch (err) {
-            console.error("ghost-bridge: reply failed", err);
-          }
+          await sendReply(reply);
+        } else if (Date.now() - started < MIN_GAP_MS) {
+          delay = MIN_GAP_MS; // server answered at once: don't spin
         }
+      } catch (err) {
+        if (connected) {
+          connected = false;
+          console.log("ghost-bridge: lost ghost-tray, retrying");
+        }
+        delay = RETRY_MS;
       }
-    } catch (err) {
-      connected = false;
+      if (delay) await sleep(delay);
     }
-    setTimeout(pollLoop, POLL_MS);
   }
-
-  pollLoop();
 
   // Clean up if Spotify ever unloads/reloads the extension page.
   window.addEventListener("beforeunload", () => {
     stopped = true;
   });
+
+  pollLoop();
 })();

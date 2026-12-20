@@ -339,8 +339,7 @@ write_config_template() {
   "poll_interval": 5.0,
   "min_track_seconds": 10.0,
   "lead_in_seconds": 2.0,
-  "volume_percent": 0,
-  "log_lines": 200
+  "volume_percent": 0
 }
 JSON
   chmod 600 "$CFG_FILE"
@@ -370,7 +369,6 @@ defaults = {
     "min_track_seconds": 10.0,
     "lead_in_seconds": 2.0,
     "volume_percent": 0,
-    "log_lines": 200,
 }
 obsolete = (
     "lastfm_api_key",
@@ -379,6 +377,7 @@ obsolete = (
     "spotify_client_secret",
     "spotify_redirect_uri",
     "device_name",
+    "log_lines",
 )
 changed = False
 for old in obsolete:

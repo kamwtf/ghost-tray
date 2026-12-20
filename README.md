@@ -16,7 +16,7 @@
     <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white">
     <img alt="Spotify Free and Premium" src="https://img.shields.io/badge/Spotify-Free%20%26%20Premium-1db954?style=flat-square&logo=spotify&logoColor=white">
   </p>
-  <img src="assets/screenshot.png" alt="ghost-tray dark status window showing the mirrored track, recent listens, editable settings and recent log" width="720">
+  <img src="assets/screenshot.png" alt="ghost-tray black-and-white window: mirroring with album cover, paused, and the settings panel" width="720">
 </div>
 
 ---
@@ -74,8 +74,8 @@ After it finishes:
 - **Real playback, real history.** Spotify's own client streams the track, so play counts, presence and Wrapped reflect real listening.
 - **ListenBrainz only.** No Last.fm and no extra scrobbler credentials. A user token is optional.
 - **Localhost bridge.** The Python app listens on `127.0.0.1:9100`; the Spicetify extension polls it and drives `Spicetify.Player` inside Spotify.
-- **Dark status window.** See the current state, mirrored track, five most recent ListenBrainz tracks, last poll time and live log — and edit settings with **Save settings** (applied immediately, no restart).
-- **Tray controls.** Green = mirroring, grey = idle, amber = paused, red = error. Menu: **Open window**, **Pause/Resume**, **Quit**. Quit pauses Spotify before exiting.
+- **Matte black-and-white glass window** (frosted, Glass Mint style). The mirrored track with its album cover (from Deezer's public search, no account or key; falls back to Spotify's own cover), your five most recent ListenBrainz tracks, and matte glass Pause, Settings and Quit buttons. Settings apply immediately, no restart. It idles at well under 1% CPU.
+- **Tray controls.** A glass ghost: bright = mirroring, dim = idle, pause badge = paused, ! badge = error. Menu: **Open window**, **Pause/Resume**, **Quit**. Quit pauses Spotify before exiting.
 - **Plays nice with re-runs.** Existing Spotify, Spicetify, adblock, app files or config are detected before setup touches them.
 - **Safe by default.** Mirrors silently at 0% volume, starts 2 s in, and skips clips shorter than 10 s; all adjustable.
 
@@ -89,7 +89,7 @@ Music app  ──▶  ListenBrainz  ──▶  ghost-tray  ◀──▶  127.0.0
 
 1. **ListenBrainz** tells ghost-tray what you are playing now, plus a few recent listens to cover track changes.
 2. **ghost-tray** finds a matching track in Spotify using Spotify's internal `searchTracks` GraphQL query, sent to the extension.
-3. **ghost-bridge.js** receives commands when it polls `/poll`, calls `Spicetify.Player.playUri` / `seek` / `pause`, and reports results back to `/reply`.
+3. **ghost-bridge.js** long-polls `/poll` (the request waits until there is a command, so it is idle between tracks), calls `Spicetify.Player.playUri` / `seek` / `pause`, and reports results back to `/reply`.
 4. When no music is playing on ListenBrainz for a while, ghost-tray pauses the active Spotify client.
 
 ## Configuration
@@ -101,11 +101,10 @@ Config lives at `~/.config/ghost-tray/config.json` and can be edited there or li
 | `listenbrainz_user` | — | ListenBrainz username (required) |
 | `listenbrainz_token` | `""` | Optional ListenBrainz user token |
 | `bridge_url` | `http://127.0.0.1:9100` | Local address shared with `ghost-bridge.js` |
-| `poll_interval` | `5` | Seconds between ListenBrainz polls |
-| `min_track_seconds` | `10` | Skip Spotify tracks shorter than this |
-| `lead_in_seconds` | `2` | Start position inside the mirrored track |
+| `poll_interval` | `5` | Seconds between ListenBrainz polls (minimum 1) |
+| `min_track_seconds` | `10` | Skip Spotify tracks shorter than this (0 = never skip) |
+| `lead_in_seconds` | `2` | Start position inside the mirrored track (0 = from the start) |
 | `volume_percent` | `0` | Spotify volume while mirroring (0 = silent) |
-| `log_lines` | `200` | Log lines kept in the status window |
 
 ## Quick checks
 

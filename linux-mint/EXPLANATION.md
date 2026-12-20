@@ -90,8 +90,7 @@ Example:
   "poll_interval": 5.0,
   "min_track_seconds": 10.0,
   "lead_in_seconds": 2.0,
-  "volume_percent": 0,
-  "log_lines": 200
+  "volume_percent": 0
 }
 ```
 
@@ -104,11 +103,10 @@ Save the file (`Ctrl+O`, Enter, then `Ctrl+X` in nano).
 | `listenbrainz_user` | Your ListenBrainz username (required) |
 | `listenbrainz_token` | Optional ListenBrainz user token from https://listenbrainz.org/settings/ ; leave empty normally |
 | `bridge_url` | local address ghost-tray listens on for the bridge extension (default `http://127.0.0.1:9100`) |
-| `poll_interval` | Seconds between ListenBrainz checks (default 5) |
-| `min_track_seconds` | Ignore tracks shorter than this many seconds (default 10) |
-| `lead_in_seconds` | Start position inside the Spotify track (default 2) |
+| `poll_interval` | Seconds between ListenBrainz checks (default 5, minimum 1) |
+| `min_track_seconds` | Ignore tracks shorter than this many seconds (default 10, 0 = never skip) |
+| `lead_in_seconds` | Start position inside the Spotify track (default 2, 0 = from the start) |
 | `volume_percent` | Spotify volume while mirroring (default 0 = silent) |
-| `log_lines` | How many log lines the status window keeps (default 200) |
 
 No Spotify client ID, secret, redirect URI, device name, or token is needed.
 
@@ -146,14 +144,17 @@ connected inside Spotify; see troubleshooting.
 Just play music in your other app like normal. Within about 5 seconds Spotify
 starts the same track silently. When you stop playing, Spotify pauses.
 
-- **Tray icon colors:** green = mirroring, grey = idle, amber = paused, red = error.
+- **Tray icon:** a matte black-and-white glass ghost. Bright ghost = mirroring, dim ghost = idle, ghost with a pause badge = paused, ghost with a ! badge = error.
 - **Tray menu:** Open window (shows status + settings), Pause/Resume, Quit.
-- **Window (dark theme):** current state, the mirrored track, your 5 most recent
-  ListenBrainz tracks, last poll time, editable settings, recent log lines, and
-  Pause/Resume, Save settings, and Quit buttons.
+- **Window (black and white):** the current state, the mirrored track with its
+  album cover (looked up on Deezer's public search, no account needed; if
+  Deezer has no match, the cover from Spotify's own search result), your 5 most recent
+  ListenBrainz tracks, and three matte glass buttons: Pause/Resume, Settings (the gear)
+  and Quit (the power button). The full log lives in
+  `~/.config/ghost-tray/ghost-tray.log`.
 - **Settings in the window:** edit ListenBrainz username/token, poll interval,
-  skip-under seconds, start position, or volume percent, then click
-  **Save settings**. Changes are written to
+  skip-under seconds, start position, or volume percent (open them with the
+  gear), then click **Save**. Changes are written to
   `~/.config/ghost-tray/config.json` and applied immediately — no service
   restart needed.
 - **Quit** pauses Spotify before exiting.
@@ -204,8 +205,10 @@ systemctl --user disable ghost-tray.service
 
 The bridge works "backwards": Spotify's renderer cannot open a listening
 socket, so ghost-tray listens on `127.0.0.1:9100` (local machine only) and the
-extension polls it every 200 ms. The app queues commands (`state`, `search`,
-`play`, `pause`, `resume`, `volume`); the extension executes them inside
+extension long-polls it: each `/poll` request is held open until a command
+is ready (or 20 s pass), so the bridge is idle between commands and replies
+are near-instant. The app queues commands (`state`, `search`,
+`play`, `pause`, `volume`); the extension executes them inside
 Spotify and posts the results back to `/reply`. `/health` shows whether the
 extension is connected. Search uses Spotify's internal `searchTracks` GraphQL
 query, so it avoids the Web API rate limit.
@@ -250,7 +253,7 @@ spicetify config extensions ghost-bridge.js- && spicetify apply
 | Log says `ghost-bridge unreachable` or `extension is not connected` | Make sure the ghost-tray service is running, Spotify is running, and `ghost-bridge.js` is in `~/.config/spicetify/Extensions/`. Then run `spicetify backup apply` and fully quit/reopen Spotify. Check with `curl -s http://127.0.0.1:9100/health`. |
 | `extension_connected` is `false` or `curl` to `:9100/health` fails | If curl fails entirely, restart the service (`systemctl --user restart ghost-tray.service`). If it prints `extension_connected: false`, the extension is not loaded: run `spicetify config extensions ghost-bridge.js` (if not already listed in `~/.config/spicetify/config-xpui.ini`), then `spicetify apply`; fully quit and reopen Spotify. |
 | After a Spotify update, `skip: no spotify match` appears for everything | Spotify changed its internal search query hash. Re-run `./setup.sh` (or choose replace app files) to refresh the extension, then run `spicetify apply` and restart Spotify. |
-| `config error: ... fill in listenbrainz_user` | Edit `~/.config/ghost-tray/config.json` and set your ListenBrainz username. |
+| Window opens with "set your ListenBrainz username in Settings" | Type your ListenBrainz username in **Settings** and click **Save settings**, or edit `~/.config/ghost-tray/config.json`. |
 | ListenBrainz user not found | Check the spelling of `listenbrainz_user`. |
 | Nothing plays when your app is playing | Make sure your app sends "playing now" updates to ListenBrainz and your ListenBrainz profile shows the track as playing now. Also check the log for `skip: no spotify match`. |
 | `skip: no spotify match` | Spotify search did not find a close enough track; try playing a more popular release or check the log. |
