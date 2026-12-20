@@ -150,11 +150,11 @@ connected inside Spotify; see troubleshooting.
 Just play music in your other app like normal. Within about 5 seconds Spotify
 starts the same track silently. When you stop playing, Spotify pauses.
 
-- **Tray icon:** a black-and-white glass ghost. Bright ghost = mirroring, dim ghost = idle, ghost with a pause badge = paused, ghost with a ! badge = error.
+- **Tray icon:** a matte black-and-white glass ghost. Bright ghost = mirroring, dim ghost = idle, ghost with a pause badge = paused, ghost with a ! badge = error.
 - **Tray menu:** Open window (shows status + settings), Pause/Resume, Quit.
 - **Window (black and white):** the current state, the mirrored track with its
   album cover (taken from Spotify's own search result), your 5 most recent
-  ListenBrainz tracks, and three glass buttons: Pause/Resume, Settings (the gear)
+  ListenBrainz tracks, and three matte glass buttons: Pause/Resume, Settings (the gear)
   and Quit (the power button). The full log lives in
   `~/.config/ghost-tray/ghost-tray.log`.
 - **Settings in the window:** edit ListenBrainz username/token, poll interval,

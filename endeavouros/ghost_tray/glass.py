@@ -1,4 +1,4 @@
-"""Black-and-white "liquid glass" artwork, drawn once with Pillow.
+"""Matte black-and-white frosted-glass artwork, drawn once with Pillow.
 
 Every icon is rendered a single time at start-up (supersampled for smooth
 edges) and then reused as a static image, so the look costs nothing while the
@@ -11,7 +11,7 @@ import io
 from functools import partial
 from typing import Callable
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageOps
 
 SS = 4  # supersampling factor
 BG = "#000000"
@@ -25,11 +25,6 @@ Glyph = Callable[[ImageDraw.ImageDraw, float, float, float, int], None]
 def _rgb(color: str) -> tuple[int, int, int]:
     c = color.lstrip("#")
     return int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
-
-
-def _vgrad(w: int, h: int, top: float, bottom: float) -> Image.Image:
-    lut = [max(0, min(255, int(top + (bottom - top) * v / 255))) for v in range(256)]
-    return Image.linear_gradient("L").resize((w, h)).point(lut)
 
 
 def _layer(size: tuple[int, int], color: str, alpha: Image.Image) -> Image.Image:
@@ -46,6 +41,12 @@ def _rounded_mask(w: int, h: int, r: float, inset: float = 0) -> Image.Image:
     return m
 
 
+def _grain(w: int, h: int, strength: int) -> Image.Image:
+    """Fine, even noise: the 'frosted' texture that makes glass read as matte."""
+    noise = Image.effect_noise((w, h), 64).point(lambda v: abs(v - 128))
+    return noise.point(lambda v: min(255, v * strength // 128))
+
+
 def glass(
     width: int,
     height: int,
@@ -55,33 +56,22 @@ def glass(
     hover: bool = False,
     base: str = BASE,
 ) -> Image.Image:
-    """A dark glass tile: frosted sheen, specular highlight, bright rim."""
+    """A matte frosted-glass tile (Glass Mint style): flat translucent white
+    frost, fine grain, an even hairline edge. No gloss, no highlights."""
     W, H, R = width * SS, height * SS, radius * SS
     size = (W, H)
     out = Image.new("RGBA", size, _rgb(bg) + (255,) if bg else (0, 0, 0, 0))
     mask = _rounded_mask(W, H, R)
-    k = 1.45 if hover else 1.0
+    frost = 40 if hover else 26
     out.alpha_composite(_layer(size, base, mask))
-    out.alpha_composite(
-        _layer(size, "#ffffff", ImageChops.multiply(_vgrad(W, H, 44 * k, 8 * k), mask))
-    )
-    spec = Image.new("L", size, 0)
-    ImageDraw.Draw(spec).ellipse(
-        (-0.25 * W, -0.95 * H, 1.25 * W, 0.42 * H), fill=int(min(255, 34 * k))
-    )
-    spec = spec.filter(ImageFilter.GaussianBlur(H * 0.05))
-    out.alpha_composite(_layer(size, "#ffffff", ImageChops.multiply(spec, mask)))
-    rim = ImageChops.subtract(mask, _rounded_mask(W, H, R, inset=1.3 * SS))
-    out.alpha_composite(
-        _layer(size, "#ffffff", ImageChops.multiply(rim, _vgrad(W, H, 190 * k, 50 * k)))
-    )
+    out.alpha_composite(_layer(size, "#ffffff", mask.point(lambda v: v * frost // 255)))
+    out.alpha_composite(_layer(size, "#ffffff", ImageChops.multiply(_grain(W, H, 22), mask)))
+    edge = ImageChops.subtract(mask, _rounded_mask(W, H, R, inset=1.0 * SS))
+    out.alpha_composite(_layer(size, "#ffffff", edge.point(lambda v: v * (70 if hover else 46) // 255)))
     if glyph is not None:
         gm = Image.new("L", size, 0)
         glyph(ImageDraw.Draw(gm), W / 2, H / 2, min(W, H), 255)
-        shadow = ImageChops.offset(gm.filter(ImageFilter.GaussianBlur(SS * 1.4)), 0, SS)
-        shadow = ImageChops.multiply(shadow.point(lambda v: v // 2), mask)
-        out.alpha_composite(_layer(size, "#000000", shadow))
-        out.alpha_composite(_layer(size, "#ffffff", gm))
+        out.alpha_composite(_layer(size, "#f4f4f4", gm))
     return out.resize((width, height), Image.LANCZOS)
 
 
@@ -164,7 +154,7 @@ def tray_icon(state: str) -> Image.Image:
 
 
 def cover(data: bytes | None, size: int, bg: str = CARD) -> Image.Image:
-    """Album cover with rounded corners and a glass rim (placeholder if no data)."""
+    """Album cover with rounded corners and a hairline edge (placeholder if no data)."""
     radius = max(6, size // 7)
     if not data:
         return glass(size, size, radius, note, bg=bg)
@@ -175,13 +165,8 @@ def cover(data: bytes | None, size: int, bg: str = CARD) -> Image.Image:
     mask = _rounded_mask(W, W, radius * SS)
     out = Image.new("RGBA", (W, W), _rgb(bg) + (255,))
     out.paste(art, (0, 0), mask)
-    out.alpha_composite(
-        _layer((W, W), "#ffffff", ImageChops.multiply(_vgrad(W, W, 26, 0), mask))
-    )
-    rim = ImageChops.subtract(mask, _rounded_mask(W, W, radius * SS, inset=1.2 * SS))
-    out.alpha_composite(
-        _layer((W, W), "#ffffff", ImageChops.multiply(rim, _vgrad(W, W, 120, 35)))
-    )
+    rim = ImageChops.subtract(mask, _rounded_mask(W, W, radius * SS, inset=1.0 * SS))
+    out.alpha_composite(_layer((W, W), "#ffffff", rim.point(lambda v: v * 46 // 255)))
     return out.resize((size, size), Image.LANCZOS)
 
 
