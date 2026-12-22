@@ -9,9 +9,8 @@ itself through the extension's local HTTP door on 127.0.0.1:9100.
 """
 from __future__ import annotations
 
-import base64
-import difflib
 import errno
+import hmac
 import json
 import logging
 import logging.handlers
@@ -32,9 +31,11 @@ from typing import Any, Callable
 
 import requests
 import tkinter as tk
-from tkinter import messagebox
 
-from . import glass
+from . import __version__, glass
+from .matching import MATCH_THRESHOLD, artist_score, match_score, norm_text
+
+USER_AGENT = f"ghost-tray/{__version__}"
 
 DEFAULTS: dict[str, Any] = {
     "listenbrainz_user": "",
@@ -44,14 +45,19 @@ DEFAULTS: dict[str, Any] = {
     "min_track_seconds": 10.0,
     "lead_in_seconds": 2.0,
     "volume_percent": 0,
+    "bridge_token": "",  # shared with ghost-bridge.js; written by setup.sh
 }
+
+LB_GRACE = 20.0  # seconds of ListenBrainz errors to ride out before pausing
+START_GRACE = 12.0  # seconds Spotify gets to actually start a track
+END_SLACK_MS = 3000  # a track this close to its end counts as finished
 
 # Album covers: Deezer's public search API first (no account or key needed),
 # then the cover from Spotify's own search result. Images are only downloaded
 # over HTTPS from these image CDNs.
 DEEZER_SEARCH = "https://api.deezer.com/search"
 COVER_HOSTS = ("dzcdn.net", "scdn.co", "spotifycdn.com")
-COVER_SIZE = 84
+COVER_SIZE = 352
 
 
 class ConfigError(RuntimeError):
@@ -73,11 +79,14 @@ NUMBER_RULES: dict[str, tuple[str, float]] = {
 }
 
 
-def validate_config(raw: dict[str, Any], *, require_user: bool) -> dict[str, Any]:
+def validate_config(
+    raw: dict[str, Any], *, require_user: bool, strict: bool = False
+) -> dict[str, Any]:
     """Merge raw values over DEFAULTS and normalise them.
 
     The single source of truth for config rules, shared by the config file
-    loader and the GUI's Save settings button. Raises ConfigError.
+    loader and the GUI's Save settings button. Raises ConfigError. `strict`
+    rejects an out-of-range volume instead of clamping it.
     """
     cfg = dict(DEFAULTS)
     cfg.update(raw)
@@ -95,11 +104,12 @@ def validate_config(raw: dict[str, Any], *, require_user: bool) -> dict[str, Any
         cfg[key] = value
     try:
         volume = float(str(cfg["volume_percent"]).strip())
-        if not math.isfinite(volume):
+        if not math.isfinite(volume) or (strict and not 0 <= volume <= 100):
             raise ValueError(volume)
         cfg["volume_percent"] = max(0, min(100, int(round(volume))))
     except (TypeError, ValueError) as exc:
         raise ConfigError("Volume (volume_percent) must be a number from 0 to 100") from exc
+    cfg["bridge_token"] = str(cfg.get("bridge_token") or "").strip()
     cfg["bridge_url"] = (
         str(cfg.get("bridge_url") or "").strip().rstrip("/") or DEFAULTS["bridge_url"]
     )
@@ -135,6 +145,15 @@ def missing_user_hint(raw_path: Path) -> str:
 
 
 @dataclass
+class HistoryEntry:
+    name: str
+    artist: str
+    outcome: str  # "Mirrored", or why it was not
+    ok: bool
+    at: float  # Unix time
+
+
+@dataclass
 class Snapshot:
     state: str = "idle"
     paused: bool = False
@@ -145,35 +164,31 @@ class Snapshot:
     recent: list[tuple[str, str, int]] = field(default_factory=list)
     cover: bytes | None = None  # PNG, already rounded/framed for the window
     cover_seq: int = 0
-
-
-def norm_text(text: str) -> str:
-    cleaned = "".join(ch.lower() if ch.isalnum() else " " for ch in text)
-    return " ".join(cleaned.split())
-
-
-def match_score(name: str, artist: str, cand_name: str, cand_artist: str) -> float:
-    """0..1 similarity of a candidate track to the one ListenBrainz reports."""
-    target_name, target_artist = norm_text(name), norm_text(artist)
-    item_name, item_artist = norm_text(cand_name), norm_text(cand_artist)
-    name_score = difflib.SequenceMatcher(None, target_name, item_name).ratio()
-    artist_score = difflib.SequenceMatcher(None, target_artist, item_artist).ratio()
-    if target_artist and item_artist and (
-        target_artist in item_artist or item_artist in target_artist
-    ):
-        artist_score = max(artist_score, 0.95)
-    return name_score * 0.6 + artist_score * 0.4
-
-
-MATCH_THRESHOLD = 0.55
+    listenbrainz_ok: bool | None = None  # None: not known yet
+    spotify_ok: bool = False
+    position_ms: int = 0  # only while mirroring; 0/0 otherwise
+    duration_ms: int = 0
+    history: list["HistoryEntry"] = field(default_factory=list)  # newest first
 
 
 class ListenBrainzError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        friendly: str = "Can't reach ListenBrainz. Trying again.",
+        permanent: bool = False,
+        retry_after: float = 0.0,
+    ) -> None:
+        super().__init__(message)
+        self.friendly = friendly  # shown in the window
+        self.permanent = permanent  # waiting won't help; the user must act
+        self.retry_after = retry_after  # seconds, when rate limited
 
 
 class BridgeError(RuntimeError):
-    pass
+    def __init__(self, message: str, kind: str = "") -> None:
+        super().__init__(message)
+        self.kind = kind  # offline, rejected, search, port or ""
 
 
 class ListenBrainzClient:
@@ -191,12 +206,29 @@ class ListenBrainzClient:
             headers["Authorization"] = f"Token {self.token}"
         try:
             resp = self.session.get(
-                f"{self.base}{path}", params=params, headers=headers, timeout=10
+                path if path.startswith("https://") else f"{self.base}{path}",
+                params=params, headers=headers, timeout=(4, 8),
             )
         except requests.RequestException as exc:
             raise ListenBrainzError(f"listenbrainz unreachable: {exc}") from exc
         if resp.status_code == 404:
-            raise ListenBrainzError(f"listenbrainz user not found: {self.user}")
+            raise ListenBrainzError(
+                f"listenbrainz user not found: {self.user}",
+                f"ListenBrainz has no user named “{self.user}”. Check Settings.",
+                permanent=True,
+            )
+        if resp.status_code == 401:
+            raise ListenBrainzError(
+                "listenbrainz rejected the user token",
+                "ListenBrainz rejected your token. Check Settings.",
+                permanent=True,
+            )
+        if resp.status_code == 429:
+            raise ListenBrainzError(
+                "listenbrainz rate limit reached",
+                "ListenBrainz asked us to slow down. Trying again soon.",
+                retry_after=self._retry_after(resp.headers),
+            )
         if resp.status_code != 200:
             raise ListenBrainzError(
                 f"listenbrainz HTTP {resp.status_code}: {resp.text.strip()[:160]}"
@@ -208,9 +240,39 @@ class ListenBrainzClient:
         if not isinstance(data, dict):
             raise ListenBrainzError("listenbrainz returned unexpected JSON")
         payload = data.get("payload")
-        return payload if isinstance(payload, dict) else {}
+        return payload if isinstance(payload, dict) else data
 
-    def now_playing(self) -> dict[str, str] | None:
+    @staticmethod
+    def _retry_after(headers: Any) -> float:
+        for name in ("Retry-After", "X-RateLimit-Reset-In"):
+            try:
+                value = float(headers.get(name) or "")
+            except ValueError:
+                continue
+            if math.isfinite(value) and value > 0:
+                return value
+        return 30.0
+
+    @staticmethod
+    def _on_spotify(metadata: dict[str, Any]) -> bool:
+        """True if this listen happened on Spotify itself."""
+        extra = metadata.get("additional_info")
+        extra = extra if isinstance(extra, dict) else {}
+        return "spotify" in f"{extra.get('music_service')} {extra.get('music_service_name')}".lower()
+
+    def check(self) -> str | None:
+        """A problem with this account to show the user, or None."""
+        try:
+            self._get("/listen-count")
+        except ListenBrainzError as exc:
+            if exc.permanent:
+                return exc.friendly
+            raise
+        if self.token and self._get(f"{self.API}/validate-token").get("valid") is False:
+            return "ListenBrainz rejected that token."
+        return None
+
+    def now_playing(self) -> dict[str, Any] | None:
         listens = self._get("/playing-now").get("listens") or []
         if not listens:
             return None
@@ -219,7 +281,18 @@ class ListenBrainzClient:
         artist = str(metadata.get("artist_name") or "").strip()
         if not name or not artist:
             return None
-        return {"name": name, "artist": artist}
+        extra = metadata.get("additional_info")
+        extra = extra if isinstance(extra, dict) else {}
+        try:
+            duration_ms = int(extra.get("duration_ms") or 0) or int(extra.get("duration") or 0) * 1000
+        except (TypeError, ValueError):
+            duration_ms = 0
+        return {
+            "name": name,
+            "artist": artist,
+            "duration_ms": max(0, duration_ms),
+            "on_spotify": self._on_spotify(metadata),
+        }
 
     def recent(self, count: int = 5) -> list[dict[str, Any]]:
         count = max(1, min(int(count), 100))
@@ -236,6 +309,7 @@ class ListenBrainzClient:
                     "name": name,
                     "artist": artist,
                     "listened_at": int(item.get("listened_at") or 0),
+                    "on_spotify": self._on_spotify(metadata),
                 }
             )
             if len(out) >= count:
@@ -243,8 +317,13 @@ class ListenBrainzClient:
         return out
 
     @staticmethod
-    def track_key(info: dict[str, str]) -> str:
+    def track_key(info: dict[str, Any]) -> str:
         return f"{info['artist'].casefold()}|{info['name'].casefold()}"
+
+
+def is_spotify_origin(origin: str) -> bool:
+    parsed = urllib.parse.urlparse(origin)
+    return parsed.scheme == "https" and (parsed.hostname or "").endswith(".spotify.com")
 
 
 class BridgeClient:
@@ -256,12 +335,16 @@ class BridgeClient:
     POLL_HOLD seconds pass), the extension runs it with Spicetify.Player and
     posts the result to /reply. Idle traffic is one request per POLL_HOLD
     seconds instead of several per second, and commands are delivered at once.
+
+    Any web page can send requests to localhost, so browser requests are only
+    accepted from Spotify's own origin, and /poll and /reply also need the
+    secret that setup.sh writes into both the config and the extension.
     """
 
     POLL_HOLD = 20.0
     CONNECTED_GRACE = 3.0
 
-    def __init__(self, base_url: str, log: logging.Logger) -> None:
+    def __init__(self, base_url: str, log: logging.Logger, token: str = "") -> None:
         self.base_url = base_url.rstrip("/")
         parsed = urllib.parse.urlparse(self.base_url)
         self.host = parsed.hostname or "127.0.0.1"
@@ -270,13 +353,15 @@ class BridgeClient:
         except ValueError:
             self.port = 9100
         self.log = log
+        self.token = token
+        self._rejected = float("-inf")  # last poll with a wrong token
         self.on_show: Callable[[], None] | None = None
         self._cond = threading.Condition()
         self._queue: deque[dict[str, Any]] = deque()
         self._inflight: dict[int, dict[str, Any]] = {}
         self._results: dict[int, dict[str, Any]] = {}
         self._next_id = 1
-        self._last_poll = 0.0
+        self._last_poll = float("-inf")
         self._waiting = 0  # long-poll requests currently held open
         self._generation = 0  # bumped by cancel_pending()
         self._closing = False
@@ -306,8 +391,39 @@ class BridgeClient:
                     except OSError:
                         pass
 
+                def _origin_ok(self) -> bool:
+                    # Host check: stops DNS rebinding (evil.example -> 127.0.0.1).
+                    host = urllib.parse.urlsplit("//" + (self.headers.get("Host") or ""))
+                    if (host.hostname or "") not in {"127.0.0.1", "localhost", "::1", bridge.host}:
+                        return False
+                    origin = self.headers.get("Origin")
+                    if origin is None:
+                        # curl and our own launcher; browsers mark cross-site
+                        # requests without an Origin (images, links) like this.
+                        return self.headers.get("Sec-Fetch-Site") in (None, "none", "same-origin")
+                    return is_spotify_origin(origin)
+
+                def _allowed(self, need_token: bool) -> bool:
+                    if not self._origin_ok():
+                        self.close_connection = True
+                        self._json(403, {"error": "forbidden"})
+                        return False
+                    if need_token and bridge.token:
+                        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                        given = (query.get("token") or [""])[0]
+                        if not hmac.compare_digest(given.encode(), bridge.token.encode()):
+                            bridge._note_rejected()
+                            self.close_connection = True
+                            self._json(403, {"error": "wrong token; re-run setup.sh"})
+                            return False
+                    return True
+
                 def _cors(self) -> None:
-                    self.send_header("Access-Control-Allow-Origin", "*")
+                    origin = self.headers.get("Origin")
+                    if not origin or not is_spotify_origin(origin):
+                        return
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                     self.send_header("Access-Control-Allow-Headers", "Content-Type")
                     self.send_header("Access-Control-Allow-Private-Network", "true")
@@ -348,6 +464,8 @@ class BridgeClient:
                 def do_GET(self) -> None:  # noqa: N802
                     parsed = urllib.parse.urlparse(self.path)
                     path = parsed.path
+                    if not self._allowed(need_token=path == "/poll"):
+                        return
                     if path == "/poll":
                         # ?wait=0 (or an old extension build) still works: it
                         # simply gets an answer after at most POLL_HOLD seconds.
@@ -394,6 +512,8 @@ class BridgeClient:
                         return
                     # Always drain the body so a kept-alive connection stays in sync.
                     raw = self.rfile.read(length) if length else b""
+                    if not self._allowed(need_token=True):
+                        return
                     if path != "/reply":
                         self._json(404, {"error": "not found"})
                         return
@@ -412,15 +532,21 @@ class BridgeClient:
                 allow_reuse_address = True
                 daemon_threads = True
 
+                def handle_error(self, request: Any, client_address: Any) -> None:
+                    # Spotify closing mid-request is normal; anything else isn't.
+                    if not isinstance(sys.exc_info()[1], OSError):
+                        bridge.log.exception("bridge request failed")
+
             try:
                 self._server = Server((self.host, self.port), Handler)
             except OSError as exc:
                 if getattr(exc, "errno", None) == errno.EADDRINUSE:
                     raise BridgeError(
-                        f"port {self.port} is already in use — another ghost-tray window/service is probably already running"
+                        f"port {self.port} is already in use — another ghost-tray window/service is probably already running",
+                        "port",
                     ) from exc
                 raise BridgeError(
-                    f"cannot listen on {self.host}:{self.port}: {exc}"
+                    f"cannot listen on {self.host}:{self.port}: {exc}", "port"
                 ) from exc
             with self._cond:
                 self._closing = False
@@ -431,6 +557,11 @@ class BridgeClient:
                 daemon=True,
             )
             self._thread.start()
+
+    def _note_rejected(self) -> None:
+        with self._cond:
+            self._rejected = time.monotonic()
+            self._cond.notify_all()
 
     def close(self) -> None:
         with self._lock:
@@ -454,7 +585,7 @@ class BridgeClient:
             self._cond.notify_all()
 
     def _connected_locked(self) -> bool:
-        return self._waiting > 0 or time.time() - self._last_poll <= self.CONNECTED_GRACE
+        return self._waiting > 0 or bool(self._inflight) or time.monotonic() - self._last_poll <= self.CONNECTED_GRACE
 
     def extension_connected(self) -> bool:
         with self._cond:
@@ -465,14 +596,14 @@ class BridgeClient:
     ) -> dict[str, Any] | None:
         """Wait up to `hold` seconds for a command. Returns {"id": 0} when
         there is nothing to do, or None if the poller hung up."""
-        deadline = time.time() + hold
+        deadline = time.monotonic() + hold
         with self._cond:
             self._waiting += 1
-            self._last_poll = time.time()
+            self._last_poll = time.monotonic()
             self._cond.notify_all()  # wake commands waiting for a connection
             try:
                 while not self._queue and not self._closing:
-                    remaining = deadline - time.time()
+                    remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
                     self._cond.wait(min(remaining, 1.0))
@@ -487,7 +618,7 @@ class BridgeClient:
                 return cmd
             finally:
                 self._waiting -= 1
-                self._last_poll = time.time()
+                self._last_poll = time.monotonic()
 
     def _requeue(self, cmd: dict[str, Any]) -> None:
         with self._cond:
@@ -512,25 +643,32 @@ class BridgeClient:
         self, name: str, params: dict[str, Any] | None = None, timeout: float = 6.0
     ) -> dict[str, Any]:
         self.start()
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         # Don't burn the whole timeout waiting for an extension that is not there.
-        connect_deadline = min(deadline, time.time() + self.CONNECTED_GRACE + 1.0)
+        connect_deadline = min(deadline, time.monotonic() + self.CONNECTED_GRACE + 1.0)
         cancelled = False
         result: dict[str, Any] | None = None
         with self._cond:
             generation = self._generation
             while not self._connected_locked():
-                remaining = connect_deadline - time.time()
+                remaining = connect_deadline - time.monotonic()
                 if remaining <= 0 or self._generation != generation:
                     break
                 self._cond.wait(min(remaining, 0.5))
             if self._generation != generation:
                 raise BridgeError(f"ghost-bridge command {name} cancelled")
             if not self._connected_locked():
+                if time.monotonic() - self._rejected < 10.0:
+                    raise BridgeError(
+                        "the ghost-bridge extension has no valid token; re-run setup.sh "
+                        "and restart Spotify",
+                        "rejected",
+                    )
                 raise BridgeError(
                     f"ghost-bridge extension is not connected at {self.base_url}; "
                     "install/enable ghost-bridge.js in Spicetify, restart Spotify, "
-                    "then restart ghost-tray.service"
+                    "then restart ghost-tray.service",
+                    "offline",
                 )
             cid = self._next_id
             self._next_id += 1
@@ -540,7 +678,7 @@ class BridgeClient:
                 if self._generation != generation:
                     cancelled = True
                     break
-                remaining = deadline - time.time()
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 self._cond.wait(remaining)
@@ -554,7 +692,8 @@ class BridgeClient:
             raise BridgeError(f"ghost-bridge command {name} timed out after {timeout:.0f}s")
         if not result.get("ok"):
             raise BridgeError(
-                f"ghost-bridge {name} failed: {result.get('error') or 'unknown error'}"
+                f"ghost-bridge {name} failed: {result.get('error') or 'unknown error'}",
+                "search" if name == "search" else "",
             )
         data = result.get("data")
         return data if isinstance(data, dict) else {}
@@ -562,10 +701,19 @@ class BridgeClient:
     def state(self) -> dict[str, Any]:
         return self._command("state", timeout=6.0)
 
-    def search_track(self, name: str, artist: str) -> dict[str, Any] | None:
-        query = f"{name} {artist}".strip()
-        data = self._command("search", {"q": query}, timeout=10.0)
-        items = data.get("items") or []
+    def search(self, name: str, artist: str) -> list[dict[str, Any]]:
+        """Everything Spotify suggests for a track, unfiltered."""
+        data = self._command("search", {"q": f"{name} {artist}".strip()}, timeout=10.0)
+        items = data.get("items")
+        return [
+            i for i in (items if isinstance(items, list) else [])
+            if isinstance(i, dict) and str(i.get("uri") or "").startswith("spotify:")
+        ]
+
+    def search_track(
+        self, name: str, artist: str, duration_ms: int = 0
+    ) -> dict[str, Any] | None:
+        items = self.search(name, artist)
         best: tuple[float, dict[str, Any]] | None = None
         for item in items:
             if not isinstance(item, dict):
@@ -573,6 +721,9 @@ class BridgeClient:
             score = match_score(
                 name, artist, str(item.get("name") or ""), str(item.get("artist") or "")
             )
+            length = int(item.get("duration_ms") or 0)
+            if score and duration_ms and length and abs(length - duration_ms) > 15_000:
+                score -= 0.1  # right name, but probably another version
             if best is None or score > best[0]:
                 best = (score, item)
         if best is None or best[0] < MATCH_THRESHOLD or not best[1].get("uri"):
@@ -591,122 +742,56 @@ class BridgeClient:
         self._command("volume", {"percent": percent}, timeout=5.0)
 
     def play(self, uri: str, position_ms: int) -> dict[str, Any]:
-        return self._command("play", {"uri": uri, "position_ms": position_ms}, timeout=8.0)
+        return self._command("play", {"uri": uri, "position_ms": position_ms}, timeout=12.0)
 
     def pause(self) -> None:
         self._command("pause", timeout=5.0)
 
 
-class Engine:
-    NEED_USER = "set your ListenBrainz username in Settings to start mirroring"
-    BRIDGE_NOTE = "Can't control Spotify. Is it running with ghost-bridge?"
+class CoverLoader:
+    """Finds album covers on its own thread, so a slow image host can never
+    delay pausing or a track change. Only the newest request matters."""
 
-    def __init__(
-        self,
-        config: dict[str, Any],
-        config_file: Path,
-        log: logging.Logger,
-    ) -> None:
-        self.cfg = config
-        self.config_file = config_file
+    def __init__(self, log: logging.Logger, deliver: Callable[[Any, bytes | None], None]) -> None:
         self.log = log
-        self.lock = threading.Lock()
-        self.stop_event = threading.Event()
-        self._wake = threading.Event()
-        self._state = "idle"
-        self._paused = False
-        self._track: tuple[str, str] = ("", "")  # (name, artist)
-        self._note = ""
-        self._cover: bytes | None = None
-        self._cover_seq = 0
+        self.deliver = deliver
+        self.http = requests.Session()
+        self.http.headers.update({"User-Agent": USER_AGENT})
         self._cover_cache: dict[str, bytes] = {}
         self._deezer_cache: dict[str, str] = {}
-        self._last_poll = 0.0
-        self._current_key: str | None = None
-        self._skipped_key: str | None = None
-        self._client_active = False
-        self._applied_volume: int | None = None
-        self._on_change: list[Callable[[], None]] = []
-        self._recent: list[tuple[str, str, int]] = []
-        self._recent_fetched = 0.0
-        self._listenbrainz_error: str | None = None
-        self._recent_error: str | None = None
-        self._search_error: str | None = None
-        self._play_error: str | None = None
-        self.http = requests.Session()
-        self.http.headers.update({"User-Agent": "ghost-tray/1.1.1"})
-        self.listenbrainz = ListenBrainzClient(
-            str(config["listenbrainz_user"]),
-            str(config.get("listenbrainz_token") or ""),
-            self.http,
-        )
-        self.bridge = BridgeClient(
-            str(config.get("bridge_url") or DEFAULTS["bridge_url"]), log
-        )
-        self.poll_interval = float(config["poll_interval"])
-        self.min_track_ms = int(float(config["min_track_seconds"]) * 1000)
-        self.lead_in_ms = int(float(config["lead_in_seconds"]) * 1000)
-        self.volume = int(config["volume_percent"])
+        self._cond = threading.Condition()
+        self._job: tuple[Any, tuple[str, str], list[str]] | None = None
+        self._thread: threading.Thread | None = None
 
-    def add_listener(self, cb: Callable[[], None]) -> None:
-        with self.lock:
-            self._on_change.append(cb)
+    def request(self, token: Any, track: tuple[str, str], fallback_urls: list[str]) -> None:
+        with self._cond:
+            self._job = (token, track, fallback_urls)
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name="covers", daemon=True)
+                self._thread.start()
+            self._cond.notify()
 
-    def _notify(self) -> None:
-        with self.lock:
-            cbs = list(self._on_change)
-        for cb in cbs:
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while self._job is None:
+                    self._cond.wait()
+                token, track, urls = self._job
+                self._job = None
             try:
-                cb()
-            except Exception:
-                pass
+                png = self.find(track, urls)
+            except Exception as exc:
+                self.log.info("cover lookup failed: %s", exc)
+                png = None
+            self.deliver(token, png)
 
-    def _set_state(
-        self, state: str, track: tuple[str, str] | None = None, note: str = ""
-    ) -> None:
-        changed = False
-        with self.lock:
-            # While paused by the user the displayed state stays "paused", even
-            # if an in-flight tick finishes with another result.
-            if self._paused and state != "paused":
-                state = "paused"
-            if state != self._state:
-                self._state = state
-                changed = True
-            if track is not None and track != self._track:
-                self._track = track
-                changed = True
-            if note != self._note:
-                self._note = note
-                changed = True
-        if changed:
-            self._notify()
-
-    @property
-    def paused(self) -> bool:
-        with self.lock:
-            return self._paused
-
-    def snapshot(self) -> Snapshot:
-        with self.lock:
-            return Snapshot(
-                state=self._state,
-                paused=self._paused,
-                name=self._track[0],
-                artist=self._track[1],
-                note=self._note,
-                last_poll=self._last_poll,
-                recent=list(self._recent),
-                cover=self._cover,
-                cover_seq=self._cover_seq,
-            )
-
-    def _show_cover(self, png: bytes | None) -> None:
-        with self.lock:
-            if png is self._cover:
-                return
-            self._cover = png
-            self._cover_seq += 1
+    def find(self, track: tuple[str, str], fallback_urls: list[str]) -> bytes | None:
+        """Deezer first, then the Spotify cover URLs we already have."""
+        for url in [self._deezer_cover_url(*track), *fallback_urls]:
+            png = self._load_cover(url)
+            if png is not None:
+                return png
+        return None
 
     def _deezer_cover_url(self, name: str, artist: str) -> str:
         """Find the album cover URL for a track on Deezer ("" if none)."""
@@ -714,24 +799,25 @@ class Engine:
         if key in self._deezer_cache:
             return self._deezer_cache[key]
         url = ""
-        queries = (f'artist:"{artist}" track:"{name}"', f"{artist} {name}")
+        q_artist, q_name = artist.replace('"', " "), name.replace('"', " ")
+        queries = (f'artist:"{q_artist}" track:"{q_name}"', f"{q_artist} {q_name}")
         try:
             for q in queries:
                 resp = self.http.get(
                     DEEZER_SEARCH, params={"q": q, "limit": 10}, timeout=(3, 6)
                 )
                 if resp.status_code != 200:
-                    break
+                    return ""  # not cached: try again next time
                 payload = resp.json()
                 items = payload.get("data") if isinstance(payload, dict) else None
                 if not isinstance(items, list):
-                    break  # quota/error response: don't retry the second query
+                    return ""  # quota/error response, not "no such album"
                 best: tuple[float, str] | None = None
                 for item in items:
                     if not isinstance(item, dict):
                         continue
                     album = item.get("album") or {}
-                    cover = str(album.get("cover_medium") or album.get("cover_big") or "")
+                    cover = str(album.get("cover_big") or album.get("cover_medium") or "")
                     if not cover:
                         continue
                     score = match_score(
@@ -753,16 +839,8 @@ class Engine:
         self._deezer_cache[key] = url
         return url
 
-    def _find_cover(self, track: tuple[str, str], fallback_urls: list[str]) -> bytes | None:
-        """Deezer first, then the Spotify cover URLs we already have."""
-        for url in [self._deezer_cover_url(*track), *fallback_urls]:
-            png = self._load_cover(url)
-            if png is not None:
-                return png
-        return None
-
     def _load_cover(self, url: str) -> bytes | None:
-        """Download and render the album cover (cached; Spotify's CDN only)."""
+        """Download and render an album cover (cached; known image hosts only)."""
         if not url:
             return None
         cached = self._cover_cache.get(url)
@@ -775,13 +853,15 @@ class Engine:
         ):
             return None
         try:
-            with self.http.get(url, timeout=(3, 6), stream=True) as resp:
+            with self.http.get(
+                url, timeout=(3, 6), stream=True, allow_redirects=False
+            ) as resp:
                 if resp.status_code != 200:
                     return None
                 data = resp.raw.read(2_000_001, decode_content=True)
             if len(data) > 2_000_000:
                 return None
-            png = glass.png_bytes(glass.cover(data, COVER_SIZE, glass.CARD))
+            png = glass.png_bytes(glass.cover(data, COVER_SIZE, glass.BG))
         except Exception as exc:
             self.log.info("cover art unavailable: %s", exc)
             return None
@@ -790,51 +870,438 @@ class Engine:
         self._cover_cache[url] = png
         return png
 
-    def _pause_client(self) -> None:
-        try:
-            self.bridge.pause()
-        except Exception as exc:
-            self.log.info("pause request failed: %s", exc)
-        finally:
-            with self.lock:
-                self._client_active = False
 
-    def _go_idle(self, reason: str | None = None) -> None:
+@dataclass
+class Playback:
+    """The track ghost-tray started in Spotify, and what we last saw of it."""
+
+    key: str
+    name: str
+    artist: str
+    uri: str
+    duration_ms: int
+    began: float  # monotonic time at which the track was at position 0
+    began_wall: float  # the same moment as Unix time
+    sent: float  # monotonic time of the play command
+    found_name: str = ""  # what Spotify calls it, when that differs
+    found_artist: str = ""
+    seen: bool = False  # Spotify confirmed it is playing this track
+    progress_ms: float = 0.0
+    progress_at: float = 0.0
+
+    def expected_ms(self, now: float) -> float:
+        """Where playback should be now if it simply kept running."""
+        if self.seen:
+            return self.progress_ms + (now - self.progress_at) * 1000
+        return (now - self.sent) * 1000
+
+    def ended(self, now: float) -> bool:
+        return self.duration_ms > 0 and self.expected_ms(now) >= self.duration_ms - END_SLACK_MS
+
+
+@dataclass
+class Hold:
+    """A track we are deliberately not playing, and what to show meanwhile.
+
+    Reasons: finished, skipped, user (they took over or paused Spotify),
+    busy (Spotify is already in use; checked again on every poll).
+    """
+
+    key: str
+    reason: str
+    track: tuple[str, str]
+    state: str
+    note: str
+
+
+class Engine:
+    """Follows ListenBrainz and keeps Spotify in step with it.
+
+    Two locks: `lock` guards plain fields and is only held briefly;
+    `_client_lock` serialises everything that talks to Spotify, so a pause
+    from the GUI and a play from the engine can never interleave.
+    """
+
+    NEED_USER = "set your ListenBrainz username in Settings to start mirroring"
+    BRIDGE_NOTES = {
+        "offline": "Spotify isn't connected. Open Spotify, or re-run setup.sh if it is open.",
+        "rejected": "Spotify has an outdated ghost-bridge. Re-run setup.sh, then restart Spotify.",
+        "search": "Spotify search failed. If Spotify was just updated, re-run setup.sh.",
+        "port": "The bridge port is in use by another program. See the log.",
+    }
+    BRIDGE_NOTE = "Spotify didn't respond. Trying again."
+
+    def __init__(
+        self,
+        config: dict[str, Any],
+        config_file: Path,
+        log: logging.Logger,
+    ) -> None:
+        self.cfg = config
+        self.config_file = config_file
+        self.log = log
+        self.lock = threading.Lock()
+        self._client_lock = threading.RLock()
+        self.stop_event = threading.Event()
+        self._wake = threading.Event()
+        self._state = "idle"
+        self._paused = False
+        self._track: tuple[str, str] = ("", "")  # (name, artist)
+        self._note = ""
+        self._cover: bytes | None = None
+        self._cover_seq = 0
+        self._cover_token: object = object()
+        self._last_poll = 0.0
+        self._play: Playback | None = None  # what we started, while it matters
+        self._client_active = False  # Spotify may be playing because of us
+        self._pause_failed = False
+        self._hold: Hold | None = None
+        self._clock: Playback | None = None  # remembers timing across pauses
+        # Songs the user matched by hand: key -> track, or None for "never".
+        self._matches_file = config_file.with_name("matches.json")
+        self._matches: dict[str, dict[str, Any] | None] = self._read_matches()
+        self._rematch: str | None = None  # key whose choice just changed
+        self._history: deque[HistoryEntry] = deque(maxlen=30)
+        self._applied_volume: int | None = None
+        self._restore_file = config_file.with_name("restore-volume")
+        self._saved_volume: int | None = self._read_saved_volume()
+        self._on_change: list[Callable[[], None]] = []
+        self._recent: list[tuple[str, str, int]] = []
+        self._recent_raw: list[dict[str, Any]] = []
+        self._recent_fetched = float("-inf")
+        self._recent_error: str | None = None
+        self._lb_ok: bool | None = None  # None until the first answer
+        self._lb_last_ok = float("-inf")
+        self._lb_retry_at = float("-inf")
+        self._logged: dict[str, str] = {}
+        self.http = requests.Session()
+        self.http.headers.update({"User-Agent": USER_AGENT})
+        self.covers = CoverLoader(log, self._deliver_cover)
+        self.listenbrainz = ListenBrainzClient(
+            str(config["listenbrainz_user"]),
+            str(config.get("listenbrainz_token") or ""),
+            self.http,
+        )
+        self.bridge = BridgeClient(
+            str(config.get("bridge_url") or DEFAULTS["bridge_url"]),
+            log,
+            str(config.get("bridge_token") or ""),
+        )
+        self._read_numbers(config)
+
+    def _read_numbers(self, cfg: dict[str, Any]) -> None:
+        self.poll_interval = float(cfg["poll_interval"])
+        self.min_track_ms = int(float(cfg["min_track_seconds"]) * 1000)
+        self.lead_in_ms = int(float(cfg["lead_in_seconds"]) * 1000)
+        self.volume = int(cfg["volume_percent"])
+
+    # ------------------------------------------------------------- state
+    def add_listener(self, cb: Callable[[], None]) -> None:
         with self.lock:
-            self._current_key = None
-            self._skipped_key = None
-            active = self._client_active
-        if active:
-            self._pause_client()
-            if reason:
-                self.log.info("paused: %s", reason)
+            self._on_change.append(cb)
+
+    def _notify(self) -> None:
+        with self.lock:
+            cbs = list(self._on_change)
+        for cb in cbs:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _set_state(
+        self, state: str, track: tuple[str, str] | None = None, note: str = ""
+    ) -> None:
+        with self.lock:
+            # While paused by the user the displayed state stays "paused", even
+            # if an in-flight tick finishes with another result.
+            if self._paused and state != "paused":
+                return
+            before = (self._state, self._track, self._note)
+            self._state = state
+            self._note = note
+            if track is not None:
+                self._track = track
+            changed = before != (self._state, self._track, self._note)
+        if changed:
+            self._notify()
+
+    def _log_once(self, topic: str, msg: str) -> None:
+        """Warn when a problem appears or changes, not on every poll."""
+        if self._logged.get(topic) != msg:
+            self._logged[topic] = msg
+            self.log.warning("%s", msg)
+
+    @property
+    def paused(self) -> bool:
+        with self.lock:
+            return self._paused
+
+    def snapshot(self) -> Snapshot:
+        spotify_ok = self.bridge.extension_connected()
+        position = duration = 0
+        play = self._play
+        with self.lock:
+            if play is not None and self._state == "mirroring" and play.duration_ms > 0:
+                duration = play.duration_ms
+                now = time.monotonic()
+                guess = play.expected_ms(now) if play.seen else (now - play.began) * 1000
+                position = int(max(0, min(duration, guess)))
+            return Snapshot(
+                state=self._state,
+                paused=self._paused,
+                name=self._track[0],
+                artist=self._track[1],
+                note=self._note,
+                last_poll=self._last_poll,
+                recent=list(self._recent),
+                cover=self._cover,
+                cover_seq=self._cover_seq,
+                listenbrainz_ok=self._lb_ok,
+                spotify_ok=spotify_ok,
+                position_ms=position,
+                duration_ms=duration,
+                history=list(self._history),
+            )
+
+    def _record(self, track: tuple[str, str], outcome: str, ok: bool, again: bool = False) -> None:
+        """Note what happened to a track; one entry per time it was played."""
+        with self.lock:
+            top = self._history[0] if self._history else None
+            if top is not None and (top.name, top.artist) == track and not again:
+                top.outcome, top.ok = outcome, ok
+            else:
+                self._history.appendleft(HistoryEntry(*track, outcome, ok, time.time()))
+
+    # ------------------------------------------------------------- manual matches
+    def _read_matches(self) -> dict[str, dict[str, Any] | None]:
+        try:
+            raw = json.loads(self._matches_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            k: v for k, v in raw.items()
+            if v is None or (isinstance(v, dict) and str(v.get("uri") or "").startswith("spotify:"))
+        }
+
+    def match_choice(self, name: str, artist: str) -> tuple[bool, dict[str, Any] | None]:
+        """(was this song matched by hand?, the chosen track or None)"""
+        key = ListenBrainzClient.track_key({"name": name, "artist": artist})
+        with self.lock:
+            return key in self._matches, self._matches.get(key)
+
+    def choose_match(
+        self, name: str, artist: str, choice: dict[str, Any] | None, automatic: bool = False
+    ) -> None:
+        """Remember which Spotify track a song is (None: never mirror it), or
+        go back to automatic matching. Applies at once if it is playing."""
+        key = ListenBrainzClient.track_key({"name": name, "artist": artist})
+        with self.lock:
+            matches = dict(self._matches)
+            if automatic:
+                matches.pop(key, None)
+            elif choice is None:
+                matches[key] = None
+            else:
+                matches[key] = {
+                    "uri": str(choice["uri"]),
+                    "name": str(choice.get("name") or name),
+                    "artist": str(choice.get("artist") or artist),
+                    "duration_ms": int(choice.get("duration_ms") or 0),
+                    "image": str(choice.get("image") or ""),
+                }
+            tmp = self._matches_file.with_name(self._matches_file.name + ".tmp")
+            tmp.write_text(json.dumps(matches, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            tmp.replace(self._matches_file)
+            self._matches = matches
+            self._rematch = key
+        self._wake.set()
+
+    # ------------------------------------------------------------- covers
+    def _show_cover(self, png: bytes | None) -> None:
+        with self.lock:
+            self._cover_token = object()  # drop any lookup still running
+            if png is not self._cover:
+                self._cover = png
+                self._cover_seq += 1
+
+    def _request_cover(self, track: tuple[str, str], urls: list[str]) -> None:
+        with self.lock:
+            token = self._cover_token = object()
+        self.covers.request(token, track, urls)
+
+    def _deliver_cover(self, token: object, png: bytes | None) -> None:
+        with self.lock:
+            if token is not self._cover_token:
+                return  # the track changed while we were looking
+            if png is not self._cover:
+                self._cover = png
+                self._cover_seq += 1
+
+    # ------------------------------------------------------------- volume
+    def _read_saved_volume(self) -> int | None:
+        """The user's own volume, if a previous run ended before restoring it."""
+        try:
+            value = int(self._restore_file.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return None
+        return value if 0 <= value <= 100 else None
+
+    def _save_volume(self, value: int | None) -> None:
+        if value == self._saved_volume:
+            return
+        self._saved_volume = value
+        try:
+            if value is None:
+                self._restore_file.unlink(missing_ok=True)
+            else:
+                self._restore_file.write_text(f"{value}\n", encoding="utf-8")
+        except OSError as exc:
+            self.log.info("could not remember the Spotify volume: %s", exc)
+
+    def _mirror_volume(self, state: dict[str, Any]) -> None:
+        """Remember the user's volume once, then switch to the mirror volume."""
+        current = volume_of(state)
+        if self._saved_volume is None and current is not None:
+            self._save_volume(current)
+        self.bridge.set_volume(self.volume)
+        self._applied_volume = self.volume
+
+    def _restore_volume(self, state: dict[str, Any]) -> None:
+        saved, current = self._saved_volume, volume_of(state)
+        if saved is None:
+            return
+        expected = self.volume if self._applied_volume is None else self._applied_volume
+        # If it is not where we left it, the user already changed it: keep that.
+        if current is None or abs(current - expected) <= 1:
+            self.bridge.set_volume(saved)
+        self._applied_volume = None
+        self._save_volume(None)
+
+    # ------------------------------------------------------------- Spotify
+    def _whose(self, state: dict[str, Any], play: Playback | None) -> str:
+        """What is loaded in Spotify: "ours", "ad", "auto" (Spotify carried on
+        by itself after our track) or "user" (someone picked other music)."""
+        uri = str(state.get("uri") or "")
+        if uri.startswith("spotify:ad:"):
+            return "ad"
+        if play is None:
+            return "user"
+        if uri == play.uri or any(
+            state.get("name")
+            and norm_text(str(state["name"])) == norm_text(name)
+            and artist_score(artist, str(state.get("artist") or "")) >= 0.9
+            for name, artist in (
+                (play.name, play.artist), (play.found_name, play.found_artist))
+            if name
+        ):
+            return "ours"  # same song; Spotify may swap in a regional copy
+        if play.ended(time.monotonic()):
+            return "auto"
+        if play.duration_ms <= 0 and volume_of(state) == self._applied_volume:
+            return "auto"  # unknown length, still at our volume
+        return "user"
+
+    def _release(self) -> bool:
+        """Stop what we started and give Spotify back: pause it unless the user
+        has put on something else, then restore their volume. False if Spotify
+        did not confirm; the caller's next tick tries again."""
+        with self._client_lock:
+            if not self._client_active and self._saved_volume is None:
+                return True
+            if not self.bridge.extension_connected():
+                # Spotify is closed. Keep the flags so that a reconnecting
+                # client is still paused and gets its volume back.
+                self._pause_failed = False
+                return False
+            try:
+                state = self.bridge.state()
+                if self._client_active and state.get("playing"):
+                    if self._whose(state, self._play or self._clock) != "user":
+                        self.bridge.pause()
+                self._client_active = False
+                self._restore_volume(state)
+            except Exception as exc:
+                self._log_once("pause", f"could not pause Spotify, will retry: {exc}")
+                self._pause_failed = self._client_active
+                return not self._client_active
+            self._logged.pop("pause", None)
+            self._pause_failed = False
+            self._play = None
+            return True
+
+    def _go_idle(self, reason: str) -> None:
+        with self._client_lock:
+            was_active = self._client_active
+            done = self._release()
+            self._hold = None
+            self._clock = None if done else self._clock
+        if was_active and done:
+            self.log.info("paused: %s", reason)
         self._show_cover(None)
-        self._set_state("idle", track=("", ""))
+        if self._pause_failed:
+            self._set_state("error", track=("", ""), note="Couldn't pause Spotify. Trying again.")
+        else:
+            self._set_state("idle", track=("", ""))
+
+    def _hold_track(
+        self, key: str, reason: str, track: tuple[str, str], state: str, note: str,
+        outcome: str = "",
+    ) -> None:
+        """Stop mirroring this track until something else plays."""
+        if outcome:
+            self._record(track, outcome, False)
+        self._hold = Hold(key, reason, track, state, note)
+        self._release()
+        self._set_state(state, track=track, note=note)
 
     def set_paused(self, paused: bool) -> None:
-        """Called from the GUI/tray threads. Never talks to the bridge itself
-        (that could block the UI for seconds); the engine thread does it."""
+        """Called from the GUI/tray threads; returns at once."""
         with self.lock:
             if self._paused == paused:
                 return
             self._paused = paused
-            if not paused:
-                self._current_key = None
-                self._skipped_key = None
         if paused:
             self._set_state("paused")
             self.log.info("mirror paused by user")
+            # Don't wait for the engine: it may be in a slow network request.
+            threading.Thread(target=self._pause_now, name="pause", daemon=True).start()
         else:
-            self._set_state("idle", track=("", ""))
+            with self.lock:
+                if self._hold is not None and self._hold.reason != "finished":
+                    self._hold = None  # Resume means "try again"
+            self._show_cover(None)
+            self._set_state("idle", track=("", ""), note="Resuming…")
             self.log.info("mirror resumed by user")
         self._wake.set()
 
-    def apply_settings(self, updates: dict[str, Any]) -> None:
+    def _pause_now(self) -> None:
+        with self._client_lock:
+            if self.paused and not self.stop_event.is_set():
+                self._settle_paused()
+
+    def _settle_paused(self) -> None:
+        self._release()
+        self._set_state(
+            "paused", note="Couldn't pause Spotify. Trying again." if self._pause_failed else ""
+        )
+
+    # ------------------------------------------------------------- settings
+    def check_account(self, user: str, token: str) -> str | None:
+        """Ask ListenBrainz whether an account exists. Returns a problem to
+        show, or None if it is fine. Raises ListenBrainzError if it can't tell."""
+        with requests.Session() as http:
+            http.headers.update({"User-Agent": USER_AGENT})
+            return ListenBrainzClient(user, token, http).check()
+
+    def apply_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
         """Validate, write and live-apply settings edited from the GUI."""
         with self.lock:
             merged = dict(self.cfg)
         merged.update(updates)
-        cfg = validate_config(merged, require_user=True)
+        cfg = validate_config(merged, require_user=True, strict=True)
 
         cfg_file = self.config_file
         tmp = cfg_file.with_name(cfg_file.name + ".tmp")
@@ -854,188 +1321,349 @@ class Engine:
         with self.lock:
             old = self.cfg
             self.cfg = cfg
-            account_changed = (
+            if (
                 cfg["listenbrainz_user"] != old.get("listenbrainz_user")
                 or cfg["listenbrainz_token"] != old.get("listenbrainz_token")
-            )
-            if account_changed:
+            ):
                 self.listenbrainz = ListenBrainzClient(
                     cfg["listenbrainz_user"], cfg["listenbrainz_token"], self.http
                 )
-                self._current_key = None
-                self._recent_fetched = 0.0
-                self._listenbrainz_error = None
-                self._recent_error = None
-            self.poll_interval = float(cfg["poll_interval"])
-            self.min_track_ms = int(float(cfg["min_track_seconds"]) * 1000)
-            self.lead_in_ms = int(float(cfg["lead_in_seconds"]) * 1000)
-            self.volume = int(cfg["volume_percent"])
+                self._recent_fetched = float("-inf")
+                self._lb_last_ok = float("-inf")
+                self._lb_retry_at = float("-inf")
+                self._lb_ok = None
+            self._read_numbers(cfg)
             # Keep the current track playing; only re-check skipped tracks
             # (the skip threshold may have changed). Volume is re-applied by
             # the engine thread on its next tick.
-            self._skipped_key = None
-            self._search_error = None
-            self._play_error = None
+            if self._hold is not None and self._hold.reason == "skipped":
+                self._hold = None
+            self._logged.clear()
         self._wake.set()
         self.log.info("settings saved and applied from GUI")
+        return cfg
 
-    def _refresh_recent(self) -> None:
-        now = time.time()
+    # ------------------------------------------------------------- ListenBrainz
+    def _refresh_recent(self, client: ListenBrainzClient) -> None:
+        now = time.monotonic()
         if now - self._recent_fetched < 30.0:
             return
+        self._recent_fetched = now  # also throttles retries after an error
         try:
-            recent = self.listenbrainz.recent(5)
+            recent = client.recent(5)
         except ListenBrainzError as exc:
-            # Throttle retries too: otherwise a timed-out recent history request
-            # would block every poll tick while ListenBrainz is unreachable.
-            self._recent_fetched = now
-            msg = f"recent history: {exc}"
-            if msg != self._recent_error:
-                self.log.warning("%s", msg)
-                self._recent_error = msg
+            self._log_once("recent", f"recent history: {exc}")
+            self._lb_backoff(exc)
             return
-        self._recent_error = None
-        self._recent_fetched = now
+        self._logged.pop("recent", None)
         items = [(item["name"], item["artist"], item["listened_at"]) for item in recent]
         with self.lock:
+            if client is not self.listenbrainz:
+                return  # the account was changed meanwhile
+            self._recent_raw = recent
             changed = items != self._recent
-            if changed:
-                self._recent = items
+            self._recent = items
         if changed:
             self._notify()
 
-    def _fail(self, track: tuple[str, str]) -> None:
-        """Error path after a bridge failure: silence Spotify if we may have
-        started it (unless we are quitting; shutdown pauses it anyway)."""
-        with self.lock:
-            active = self._client_active
-            self._current_key = None
-        if active and not self.stop_event.is_set():
-            self._pause_client()
+    def _lb_backoff(self, exc: ListenBrainzError) -> None:
+        if exc.retry_after:
+            self._lb_retry_at = time.monotonic() + min(120.0, max(1.0, exc.retry_after))
+
+    def _listenbrainz_failed(self, exc: ListenBrainzError) -> None:
+        """Ride out short outages, but don't leave Spotify playing unattended."""
+        self._log_once("listenbrainz", str(exc))
+        self._lb_backoff(exc)
+        self._lb_ok = False
+        if not exc.permanent and time.monotonic() - self._lb_last_ok < LB_GRACE:
+            with self._client_lock:
+                play = self._play
+                if play is not None and not self.paused:
+                    self._supervise(play)
+            return
+        with self._client_lock:
+            self._release()
+            self._hold = None
         self._show_cover(None)
-        self._set_state("error", track=track, note=self.BRIDGE_NOTE)
+        self._set_state("error", track=("", ""), note=exc.friendly)
+
+    # ------------------------------------------------------------- the loop
+    def _bridge_failed(self, exc: Exception, track: tuple[str, str]) -> None:
+        kind = exc.kind if isinstance(exc, BridgeError) else ""
+        self._log_once("bridge", f"{track[1]} — {track[0]}: {exc}")
+        self._release()
+        self._play = None  # start it again once Spotify answers
+        self._set_state("error", track=track, note=self.BRIDGE_NOTES.get(kind, self.BRIDGE_NOTE))
+
+    def _supervise(self, play: Playback) -> None:
+        """Check that Spotify is really still playing our track."""
+        track = (play.name, play.artist)
+        try:
+            state = self.bridge.state()
+        except Exception as exc:
+            self._bridge_failed(exc, track)
+            return
+        now = time.monotonic()
+        whose = self._whose(state, play)
+        playing = bool(state.get("playing"))
+        if whose == "ad":
+            self._set_state("mirroring", track=track, note="Spotify is playing an ad")
+            return
+        if whose == "ours" and playing:
+            try:
+                progress = float(state.get("progress") or 0.0)
+            except (TypeError, ValueError):
+                progress = 0.0
+            # Spotify set to repeat: our track finished and began again.
+            if play.seen and play.ended(now) and progress + 5000 < play.progress_ms:
+                self._finish(play)
+                return
+            play.seen, play.progress_ms, play.progress_at = True, progress, now
+            self._logged.pop("bridge", None)
+            self._sync_volume(state)
+            self._set_state("mirroring", track=track)
+            return
+        if play.seen and (whose == "auto" or play.ended(now)):
+            self._finish(play)
+            return
+        if not play.seen:
+            if now - play.sent < START_GRACE:
+                return  # still loading
+            self._log_once("bridge", f"Spotify did not start {play.artist} — {play.name}; retrying")
+            self._release()
+            self._play = None
+            self._set_state("error", track=track, note="Spotify didn't start this track. Trying again.")
+            return
+        if whose == "ours":
+            self.log.info("our track was paused inside Spotify")
+            self._hold_track(
+                play.key, "user", track, "idle", "Paused in Spotify. Waiting for the next track.",
+                "Paused in Spotify",
+            )
+        else:
+            self.log.info("Spotify is being used for something else; stepping aside")
+            self._hold_track(
+                play.key, "user", track, "idle", "You're using Spotify. Waiting for the next track.",
+                "You used Spotify",
+            )
+
+    def _sync_volume(self, state: dict[str, Any]) -> None:
+        current = volume_of(state)
+        try:
+            if self._applied_volume != self.volume:  # changed in Settings
+                self.bridge.set_volume(self.volume)
+                self._applied_volume = self.volume
+            elif current is not None and abs(current - self.volume) > 1:
+                self._save_volume(current)  # changed in Spotify: respect it
+        except BridgeError as exc:
+            self.log.info("volume update failed: %s", exc)
+
+    def _finish(self, play: Playback) -> None:
+        self.log.info("finished %s — %s", play.artist, play.name)
+        self._hold_track(
+            play.key, "finished", (play.name, play.artist), "idle",
+            "Finished. Waiting for the next track.",
+        )
+
+    def _repeat_started(self, key: str) -> float | None:
+        """When ListenBrainz logs the finished song a second time, it is on
+        repeat. Returns when that play began (Unix time)."""
+        clock = self._clock
+        if clock is None or clock.key != key or clock.duration_ms <= 0:
+            return None
+        length = clock.duration_ms / 1000
+        for item in self._recent_raw:
+            began = item["listened_at"]
+            if (
+                not item["on_spotify"]
+                and ListenBrainzClient.track_key(item) == key
+                and began > clock.began_wall + 0.8 * length
+                and began + length > time.time() + 10
+            ):
+                return float(began)
+        return None
 
     def _tick(self) -> None:
-        with self.lock:
-            paused = self._paused
-            active = self._client_active
-        if paused:
-            if active:
-                self._pause_client()
+        if self.paused:
+            with self._client_lock:
+                if self.paused:
+                    self._settle_paused()
             return
-        client = self.listenbrainz
+        with self.lock:
+            client = self.listenbrainz
         if not client.user:
-            if self._listenbrainz_error != self.NEED_USER:
-                self.log.warning("%s", self.NEED_USER)
-                self._listenbrainz_error = self.NEED_USER
+            self._log_once("listenbrainz", self.NEED_USER)
             self._set_state("error", track=("", ""), note="Add your ListenBrainz username in Settings")
+            return
+        if time.monotonic() < self._lb_retry_at:
+            with self._client_lock:
+                if self._play is not None and not self.paused:
+                    self._supervise(self._play)
             return
         try:
             info = client.now_playing()
         except ListenBrainzError as exc:
-            msg = str(exc)
-            if msg != self._listenbrainz_error:
-                self.log.warning("%s", msg)
-                self._listenbrainz_error = msg
+            if client is self.listenbrainz:
+                self._listenbrainz_failed(exc)
             return
-        self._listenbrainz_error = None
-        if self._state == "error" and self._note.startswith("Add your"):
-            self._set_state("idle", track=("", ""))
-        self._refresh_recent()
+        if client is not self.listenbrainz:
+            self._wake.set()  # account changed while we asked the old one
+            return
+        self._logged.pop("listenbrainz", None)
         with self.lock:
+            self._lb_ok = True
+            self._lb_last_ok = time.monotonic()
             self._last_poll = time.time()
+        with self._client_lock:
+            if not self.paused and not self.stop_event.is_set():
+                self._follow(info)
+        # Last, so a slow history request never delays the music.
+        self._refresh_recent(client)
+
+    def _follow(self, info: dict[str, Any] | None) -> None:
         if info is None:
             self._go_idle("listenbrainz reports nothing playing")
             return
         key = ListenBrainzClient.track_key(info)
+        play = self._play
         with self.lock:
-            same_track = key == self._current_key and self._state == "mirroring"
-            skipped = key == self._skipped_key
-            volume_stale = self._applied_volume != self.volume
-            volume = self.volume
-        if same_track:
-            if volume_stale:
-                try:
-                    self.bridge.set_volume(volume)
-                    with self.lock:
-                        self._applied_volume = volume
-                except BridgeError as exc:
-                    self.log.info("volume update failed: %s", exc)
+            rematch, self._rematch = self._rematch == key, None
+        if rematch:
+            self._hold = None
+            self._start(key, (info["name"], info["artist"]), info, None)
             return
-        if skipped:
+        if play is not None and play.key == key and self._client_active:
+            self._supervise(play)
             return
-        label = f"{info['artist']} — {info['name']}"
         track = (info["name"], info["artist"])
+        repeat_began: float | None = None
+        hold = self._hold
+        if hold is not None and hold.key == key:
+            if hold.reason == "finished":
+                repeat_began = self._repeat_started(key)
+            if repeat_began is None:
+                self._release()  # finishes a pause that failed earlier
+                if hold.reason != "busy":
+                    self._set_state(hold.state, track=hold.track, note=hold.note)
+                    return
+        if info.get("on_spotify"):
+            # Your ListenBrainz account is reporting Spotify itself. Mirroring
+            # that would restart and mute the music you are listening to. It
+            # may also be reporting our own playback under a different spelling.
+            if (
+                play is not None
+                and self._client_active
+                and match_score(play.name, play.artist, *track) >= MATCH_THRESHOLD
+            ):
+                self._supervise(play)
+                return
+            self._hold_track(key, "busy", track, "idle", "Already playing on Spotify",
+                             "Already on Spotify")
+            return
+        self._start(key, track, info, repeat_began)
+
+    def _start(
+        self, key: str, track: tuple[str, str], info: dict[str, Any], repeat_began: float | None
+    ) -> None:
+        label = f"{track[1]} — {track[0]}"
+        previous = self._play
         try:
-            resolved = self.bridge.search_track(info["name"], info["artist"])
-        except BridgeError as exc:
-            msg = f"bridge search failed for {label}: {exc}"
-            if msg != self._search_error:
-                self.log.warning("%s", msg)
-                self._search_error = msg
-            self._fail(track)
-            return
+            state = self.bridge.state()
+            if (
+                state.get("playing")
+                and self._whose(state, previous) == "user"
+                and (volume_of(state) or 0) > 0
+            ):
+                self._client_active = False
+                self._play = None
+                self._restore_volume(state)
+                note = "Spotify is already playing something else"
+                self._hold = Hold(key, "busy", track, "idle", note)
+                self._record(track, "Spotify was in use", False)
+                self._set_state("idle", track=track, note=note)
+                self._show_cover(None)
+                return
+            chosen, resolved = self.match_choice(*track)
+            if not chosen:
+                resolved = self.bridge.search_track(
+                    track[0], track[1], int(info.get("duration_ms") or 0)
+                )
         except Exception as exc:
-            msg = f"search failed for {label}: {exc}"
-            if msg != self._search_error:
-                self.log.warning("%s", msg)
-                self._search_error = msg
-            self._go_idle()
+            self._show_cover(None)
+            self._bridge_failed(exc, track)
             return
-        self._search_error = None
         if resolved is None:
-            self._go_idle()
-            with self.lock:
-                self._skipped_key = key
+            self._show_cover(None)
+            if chosen:
+                self._hold_track(
+                    key, "skipped", track, "skipped",
+                    "You chose not to mirror this song", "Your choice")
+                return
+            self._hold_track(
+                key, "skipped", track, "skipped", "No match on Spotify", "No match")
             self.log.info("skip: no spotify match for %s", label)
             return
         duration_ms = int(resolved.get("duration_ms") or 0)
-        if 0 < duration_ms < self.min_track_ms:
-            self._go_idle()
-            with self.lock:
-                self._skipped_key = key
-            self.log.info(
-                "skip: %s is %ds, under the %ds floor",
-                label,
-                duration_ms // 1000,
-                self.min_track_ms // 1000,
+        if not chosen and 0 < duration_ms < self.min_track_ms:
+            self._show_cover(None)
+            self._hold_track(
+                key, "skipped", track, "skipped",
+                f"Shorter than {self.min_track_ms / 1000:g} s, so it is skipped", "Too short",
+            )
+            self.log.info("skip: %s is only %ds long", label, duration_ms // 1000)
+            return
+        position_ms = self._position(key, duration_ms, repeat_began)
+        if position_ms is None:
+            self._hold_track(
+                key, "finished", track, "idle", "Finished. Waiting for the next track."
             )
             return
-        with self.lock:
-            if self._paused or self.stop_event.is_set():
-                return  # user paused/quit while we were searching
-            # Mark active before sending play: if the command is delivered but
-            # its reply is lost or late, we still pause Spotify later.
-            self._client_active = True
-            volume = self.volume
-            lead_in_ms = self.lead_in_ms
-        try:
-            self.bridge.set_volume(volume)
-            with self.lock:
-                self._applied_volume = volume
-            played = self.bridge.play(resolved["uri"], lead_in_ms)
-        except Exception as exc:
-            msg = f"play failed for {label}: {exc}"
-            if msg != self._play_error:
-                self.log.warning("%s", msg)
-                self._play_error = msg
-            self._fail(track)
-            return
-        self._play_error = None
-        with self.lock:
-            self._current_key = key
-            self._skipped_key = None
-            paused = self._paused
-        self.log.info("playing %s (match %.2f)", label, float(resolved.get("score") or 0.0))
-        self._set_state("mirroring", track=track)
-        if paused:
-            self._wake.set()  # paused mid-play: next loop pauses Spotify at once
-            return
-        self._show_cover(
-            self._find_cover(
-                track, [str(resolved.get("image") or ""), str(played.get("image") or "")]
-            )
+        if self.paused or self.stop_event.is_set():
+            return  # user paused/quit while we were searching
+        self._show_cover(None)
+        # Mark active before sending play: if the command is delivered but its
+        # reply is lost or late, we still pause Spotify later.
+        self._client_active = True
+        now = time.monotonic()
+        play = Playback(
+            key=key, name=track[0], artist=track[1], uri=resolved["uri"],
+            duration_ms=duration_ms, began=now - position_ms / 1000,
+            began_wall=time.time() - position_ms / 1000, sent=now,
+            found_name=str(resolved.get("name") or ""),
+            found_artist=str(resolved.get("artist") or ""),
         )
+        self._play = play
+        if self._clock is None or self._clock.key != key or repeat_began is not None:
+            self._clock = play
+        self._hold = None
+        try:
+            self._mirror_volume(state)
+            played = self.bridge.play(resolved["uri"], position_ms)
+        except Exception as exc:
+            self._bridge_failed(exc, track)
+            return
+        self.log.info("playing %s (match %.2f)", label, float(resolved.get("score") or 0.0))
+        self._record(track, "Mirrored", True, again=repeat_began is not None)
+        self._set_state("mirroring", track=track)
+        self._request_cover(
+            track, [str(resolved.get("image") or ""), str(played.get("image") or "")]
+        )
+
+    def _position(self, key: str, duration_ms: int, repeat_began: float | None) -> int | None:
+        """Start position; None if the song would already be over. Coming back
+        to a song after a pause joins it where the music app is now."""
+        if repeat_began is not None:
+            position = int((time.time() - repeat_began) * 1000)
+        elif self._clock is not None and self._clock.key == key:
+            position = int((time.monotonic() - self._clock.began) * 1000)
+        else:
+            position = self.lead_in_ms
+            if duration_ms > 0:
+                position = min(position, max(0, duration_ms - 5000))
+            return position
+        if duration_ms > 0 and position >= duration_ms - 5000:
+            return None
+        return max(position, self.lead_in_ms)
 
     def run(self) -> None:
         self.log.info(
@@ -1049,7 +1677,6 @@ class Engine:
             self.log.info("ghost-bridge reachable at %s", self.bridge.base_url)
         except BridgeError as exc:
             self.log.warning("%s", exc)  # the message already says how to fix it
-            self._set_state("error", note=self.BRIDGE_NOTE)
         while not self.stop_event.is_set():
             try:
                 self._tick()
@@ -1061,20 +1688,31 @@ class Engine:
             self._wake.clear()
         self._shutdown()
 
+    def wake(self) -> None:
+        """Check again now instead of at the next poll."""
+        self._wake.set()
+
     def request_stop(self) -> None:
         self.stop_event.set()
         self.bridge.cancel_pending()
         self._wake.set()
 
     def _shutdown(self) -> None:
-        with self.lock:
+        with self._client_lock:
             active = self._client_active
-        if active:
-            self._pause_client()
-            self.log.info("paused client on shutdown")
+            if self._release() and active:
+                self.log.info("paused client on shutdown")
         self.bridge.close()
         self.http.close()
         self.log.info("engine stopped")
+
+
+def volume_of(state: dict[str, Any]) -> int | None:
+    """Spotify's volume in percent, or None (older extension)."""
+    value = state.get("volume")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(round(value)) if math.isfinite(value) and 0 <= value <= 100 else None
 
 
 def make_icon_image(state: str) -> Any:
@@ -1161,419 +1799,36 @@ class Tray:
                 pass
 
 
-def pick_font(root: tk.Misc) -> str:
-    from tkinter import font as tkfont
+def tray_host_available() -> bool:
+    """Is there a panel that would actually show a tray icon right now?
 
-    families = set(tkfont.families(root))
-    for name in ("Inter", "Ubuntu", "Noto Sans", "Cantarell", "DejaVu Sans"):
-        if name in families:
-            return name
-    return "Helvetica"
+    pystray does not report this, and hiding the window behind an icon nobody
+    can see would lose the app."""
+    try:  # StatusNotifier hosts (Cinnamon, KDE, GNOME with the extension, waybar)
+        from gi.repository import Gio, GLib
 
-
-def ago(ts: int, now: float) -> str:
-    if ts <= 0:
-        return ""
-    secs = max(0, int(now - ts))
-    if secs < 60:
-        return "now"
-    if secs < 3600:
-        return f"{secs // 60} min"
-    if secs < 86400:
-        return f"{secs // 3600} h"
-    return f"{secs // 86400} d"
-
-
-class GlassButton(tk.Label):
-    """Image-only button using pre-rendered glass tiles (normal + hover)."""
-
-    def __init__(
-        self,
-        parent: tk.Misc,
-        images: tuple[tk.PhotoImage, tk.PhotoImage],
-        command: Callable[[], None],
-        bg: str,
-        **kw: Any,
-    ) -> None:
-        super().__init__(parent, image=images[0], bg=bg, bd=0, cursor="hand2", **kw)
-        self.images = images
-        self.command = command
-        self._hover = False
-        self.bind("<Enter>", lambda e: self._set_hover(True))
-        self.bind("<Leave>", lambda e: self._set_hover(False))
-        self.bind("<ButtonRelease-1>", self._click)
-
-    def set_images(self, images: tuple[tk.PhotoImage, tk.PhotoImage]) -> None:
-        if images is not self.images:
-            self.images = images
-            self.configure(image=images[1 if self._hover else 0])
-
-    def _set_hover(self, on: bool) -> None:
-        self._hover = on
-        self.configure(image=self.images[1 if on else 0])
-
-    def _click(self, event: Any) -> None:
-        if 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height():
-            self.command()
-
-
-class StatusWindow:
-    BG = glass.BG
-    CARD = glass.CARD
-    BORDER = "#242424"
-    TEXT = "#f2f2f2"
-    MUTED = "#8a8a8a"
-    FAINT = "#555555"
-    ENTRY_BG = "#000000"
-    WIDTH = 400
-    STATE_TEXT = {
-        "mirroring": "MIRRORING",
-        "idle": "IDLE",
-        "paused": "PAUSED",
-        "error": "ERROR",
-    }
-
-    def __init__(
-        self,
-        root: tk.Tk,
-        engine: Engine,
-        log: logging.Logger,
-        holder: dict[str, Any],
-    ) -> None:
-        self.root = root
-        self.engine = engine
-        self.log = log
-        self.holder = holder
-        self.on_quit: Callable[[], None] | None = None
-        self.font = pick_font(root)
-        self._shown: dict[str, Any] = {}
-        self._cover_seq = -1
-        self._settings_open = False
-        self._make_images()
-        self._build()
-
-    # ---------------------------------------------------------------- assets
-    def _photo(self, img: Any) -> tk.PhotoImage:
-        return tk.PhotoImage(master=self.root, data=glass.png_b64(img), format="png")
-
-    def _pair(self, glyph: Any, bg: str, size: int = 40) -> tuple[tk.PhotoImage, tk.PhotoImage]:
-        return (
-            self._photo(glass.glass(size, size, size * 3 // 10, glyph, bg=bg)),
-            self._photo(glass.glass(size, size, size * 3 // 10, glyph, bg=bg, hover=True)),
-        )
-
-    def _make_images(self) -> None:
-        self.img_logo = self._photo(glass.glass(34, 34, 10, glass.ghost))
-        self.img_pause = self._pair(glass.pause, self.BG)
-        self.img_play = self._pair(glass.play, self.BG)
-        self.img_gear = self._pair(glass.gear, self.BG)
-        self.img_power = self._pair(glass.power, self.BG)
-        self.img_save = (
-            self._photo(glass.glass(150, 36, 18, bg=self.CARD)),
-            self._photo(glass.glass(150, 36, 18, bg=self.CARD, hover=True)),
-        )
-        self.img_no_cover = self._photo(glass.cover(None, COVER_SIZE, self.CARD))
-        self.img_cover: tk.PhotoImage | None = None
-
-    # ---------------------------------------------------------------- helpers
-    def _f(self, size: int, weight: str = "normal") -> tuple[str, int, str]:
-        return (self.font, size, weight)
-
-    def _label(self, parent: tk.Misc, size: int = 10, color: str | None = None,
-               weight: str = "normal", bg: str | None = None, **kw: Any) -> tk.Label:
-        return tk.Label(parent, bg=bg or self.CARD, fg=color or self.TEXT,
-                        font=self._f(size, weight), **kw)
-
-    def _card(self) -> tk.Frame:
-        return tk.Frame(self.root_frame, bg=self.CARD, highlightthickness=1,
-                        highlightbackground=self.BORDER, padx=16, pady=14)
-
-    def _set(self, key: str, widget: tk.Widget, **options: Any) -> None:
-        value = tuple(sorted(options.items()))
-        if self._shown.get(key) != value:
-            self._shown[key] = value
-            widget.configure(**options)
-
-    # ---------------------------------------------------------------- layout
-    def _build(self) -> None:
-        root = self.root
-        root.title("ghost-tray")
-        root.configure(bg=self.BG)
-        root.resizable(False, False)
-        try:
-            self._icon_photo = self._photo(glass.tray_icon("mirroring"))
-            root.iconphoto(True, self._icon_photo)
-        except tk.TclError:
-            pass
-        frame = self.root_frame = tk.Frame(root, bg=self.BG, padx=18, pady=16)
-        frame.pack(fill="both", expand=True)
-        # Fixed width so the window doesn't jump around as text changes.
-        tk.Frame(frame, bg=self.BG, width=self.WIDTH, height=0).pack()
-
-        # header: logo, name, state chip
-        header = tk.Frame(frame, bg=self.BG)
-        header.pack(fill="x")
-        tk.Label(header, image=self.img_logo, bg=self.BG).pack(side="left")
-        self._label(header, 15, weight="bold", bg=self.BG, text="ghost-tray").pack(
-            side="left", padx=(10, 0))
-        self.chip = tk.Canvas(header, width=130, height=26, bg=self.BG, highlightthickness=0)
-        self.chip.pack(side="right")
-
-        # now playing
-        now = self._card()
-        now.pack(fill="x", pady=(16, 0))
-        self.cover_label = tk.Label(now, image=self.img_no_cover, bg=self.CARD, bd=0)
-        self.cover_label.pack(side="left")
-        text = tk.Frame(now, bg=self.CARD, padx=14)
-        text.pack(side="left", fill="x", expand=True)
-        self.title_label = self._label(text, 15, weight="bold", anchor="w",
-                                       justify="left", wraplength=250)
-        self.title_label.pack(anchor="w", fill="x")
-        self.artist_label = self._label(text, 11, self.MUTED, anchor="w",
-                                        justify="left", wraplength=250)
-        self.artist_label.pack(anchor="w", fill="x")
-        self.meta_label = self._label(text, 9, self.FAINT, anchor="w",
-                                      justify="left", wraplength=250)
-        self.meta_label.pack(anchor="w", fill="x", pady=(6, 0))
-
-        # recent listens
-        self.recent_card = self._card()
-        self._label(self.recent_card, 8, self.MUTED, "bold",
-                    text="RECENT ON LISTENBRAINZ").pack(anchor="w", pady=(0, 6))
-        self.recent_rows: list[tuple[tk.Label, tk.Label, tk.Label]] = []
-        for _ in range(5):
-            row = tk.Frame(self.recent_card, bg=self.CARD)
-            row.pack(fill="x", pady=2)
-            when = self._label(row, 9, self.FAINT)
-            when.pack(side="right")
-            name = self._label(row, 10, weight="bold")
-            name.pack(side="left")
-            artist = self._label(row, 10, self.MUTED)
-            artist.pack(side="left", padx=(8, 0))
-            self.recent_rows.append((name, artist, when))
-        self.recent_empty = self._label(self.recent_card, 10, self.FAINT,
-                                        text="Nothing yet")
-
-        # settings (shown in place of the recent list)
-        self.settings_card = self._card()
-        self._build_settings(self.settings_card)
-
-        # controls
-        bar = tk.Frame(frame, bg=self.BG)
-        bar.pack(fill="x", side="bottom", pady=(16, 0))
-        self.toggle_button = GlassButton(bar, self.img_pause, self._toggle, self.BG)
-        self.toggle_button.pack(side="left")
-        GlassButton(bar, self.img_gear, self._toggle_settings, self.BG).pack(
-            side="left", padx=(10, 0))
-        GlassButton(bar, self.img_power, self._quit, self.BG).pack(side="right")
-
-        self._show_panel(settings=not self.engine.cfg.get("listenbrainz_user"))
-        root.protocol("WM_DELETE_WINDOW", self._on_close)
-
-    def _build_settings(self, card: tk.Frame) -> None:
-        cfg = self.engine.cfg
-        self.vars: dict[str, tk.StringVar] = {}
-        fields = (
-            ("listenbrainz_user", "ListenBrainz username", "Required", None),
-            ("listenbrainz_token", "ListenBrainz token", "Optional", "•"),
-            ("poll_interval", "Poll every", "Seconds, minimum 1", None),
-            ("volume_percent", "Volume while mirroring", "Percent, 0 is silent", None),
-            ("min_track_seconds", "Skip tracks shorter than", "Seconds, 0 never skips", None),
-            ("lead_in_seconds", "Start position", "Seconds into the track", None),
-        )
-        card.grid_columnconfigure(0, weight=1)
-        for i, (key, title, hint, show) in enumerate(fields):
-            value = cfg.get(key, "")
-            if isinstance(value, float) and value.is_integer():
-                value = int(value)
-            var = self.vars[key] = tk.StringVar(value=str(value))
-            self._label(card, 10, weight="bold", text=title, anchor="w").grid(
-                row=i * 2, column=0, sticky="w", pady=(10 if i else 0, 0))
-            self._label(card, 8, self.FAINT, text=hint, anchor="w").grid(
-                row=i * 2 + 1, column=0, sticky="w")
-            tk.Entry(
-                card, textvariable=var, show=show or "", width=16,
-                bg=self.ENTRY_BG, fg=self.TEXT, insertbackground=self.TEXT,
-                relief="flat", highlightthickness=1, highlightbackground=self.BORDER,
-                highlightcolor="#9a9a9a", font=self._f(10),
-            ).grid(row=i * 2, column=1, rowspan=2, sticky="e", ipady=5,
-                   pady=(10 if i else 0, 0))
-        bottom = tk.Frame(card, bg=self.CARD)
-        bottom.grid(row=len(fields) * 2, column=0, columnspan=2, sticky="ew", pady=(16, 0))
-        save = tk.Label(bottom, image=self.img_save[0], text="Save", compound="center",
-                        fg=self.TEXT, bg=self.CARD, font=self._f(10, "bold"), cursor="hand2")
-        save.bind("<Enter>", lambda e: save.configure(image=self.img_save[1]))
-        save.bind("<Leave>", lambda e: save.configure(image=self.img_save[0]))
-        save.bind("<ButtonRelease-1>", lambda e: self._save_settings())
-        save.pack(side="right")
-        self.settings_message = self._label(bottom, 9, self.MUTED, text="")
-        self.settings_message.pack(side="left")
-
-    def _show_panel(self, settings: bool) -> None:
-        self._settings_open = settings
-        if settings:
-            self.recent_card.pack_forget()
-            self.settings_card.pack(fill="x", pady=(12, 0))
-        else:
-            self.settings_card.pack_forget()
-            self.recent_card.pack(fill="x", pady=(12, 0))
-
-    # ---------------------------------------------------------------- actions
-    def _toggle(self) -> None:
-        self.engine.set_paused(not self.engine.paused)
-        self.refresh_now()
-
-    def _toggle_settings(self) -> None:
-        self._show_panel(not self._settings_open)
-
-    def _quit(self) -> None:
-        if self.on_quit:
-            self.on_quit()
-
-    def _on_close(self) -> None:
-        # With a tray icon, closing the window only hides it; without one, it ends the app.
-        if self.holder.get("can_hide"):
-            self.hide()
-        else:
-            self._quit()
-
-    def _save_settings(self) -> None:
-        try:
-            self.engine.apply_settings({k: v.get() for k, v in self.vars.items()})
-        except ConfigError as exc:
-            messagebox.showerror("ghost-tray settings", f"{exc}.", parent=self.root)
-            return
-        except Exception as exc:
-            messagebox.showerror(
-                "ghost-tray settings", f"Could not save settings:\n{exc}", parent=self.root
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        for name in ("org.kde.StatusNotifierWatcher", "org.x.StatusNotifierWatcher"):
+            reply = bus.call_sync(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                "NameHasOwner", GLib.Variant("(s)", (name,)), None,
+                Gio.DBusCallFlags.NONE, 500, None,
             )
-            return
-        self.settings_message.configure(text="Saved and applied")
-        self.root.after(1200, lambda: self._show_panel(False))
-        self.root.after(4000, lambda: self.settings_message.configure(text=""))
+            if reply.unpack()[0]:
+                return True
+    except Exception:
+        pass
+    try:  # classic X11 notification area
+        from Xlib import X, display
 
-    def show(self) -> None:
-        self.root.deiconify()
-        self.root.lift()
+        d = display.Display()
         try:
-            self.root.attributes("-topmost", True)
-            self.root.after(200, lambda: self.root.attributes("-topmost", False))
-        except tk.TclError:
-            pass
-        self.refresh_now()
-
-    def hide(self) -> None:
-        self.root.withdraw()
-
-    def start_poll(self) -> None:
-        self._poll()
-
-    def _poll(self) -> None:
-        try:
-            if self.holder.get("quit"):
-                self.root.destroy()
-                return
-            if self.holder.get("show"):
-                self.holder["show"] = False
-                self.show()
-            elif self.root.state() != "withdrawn":
-                self.refresh_now()
-        except tk.TclError:
-            return
+            atom = d.intern_atom(f"_NET_SYSTEM_TRAY_S{d.get_default_screen()}")
+            return d.get_selection_owner(atom) != X.NONE
         finally:
-            try:
-                self.root.after(250, self._poll)
-            except tk.TclError:
-                pass
-
-    # ---------------------------------------------------------------- refresh
-    def _draw_chip(self, state: str) -> None:
-        from tkinter import font as tkfont
-
-        c = self.chip
-        c.delete("all")
-        text = self.STATE_TEXT.get(state, state.upper())
-        font = self._f(8, "bold")
-        width = int(c["width"])
-        pill = tkfont.Font(root=self.root, font=font).measure(text) + 40
-        x0, x1, r = width - pill, width - 1, 12
-        fill, rim = "#151515", "#2e2e2e"
-        c.create_oval(x0, 1, x0 + 2 * r, 25, fill=fill, outline=rim)
-        c.create_oval(x1 - 2 * r, 1, x1, 25, fill=fill, outline=rim)
-        c.create_rectangle(x0 + r, 1, x1 - r, 25, fill=fill, outline="")
-        c.create_line(x0 + r, 1, x1 - r, 1, fill=rim)
-        c.create_line(x0 + r, 25, x1 - r, 25, fill=rim)
-        mx, my = x0 + 15, 13
-        if state == "paused":
-            c.create_rectangle(mx - 4, my - 4, mx - 1, my + 4, fill=self.TEXT, outline="")
-            c.create_rectangle(mx + 1, my - 4, mx + 4, my + 4, fill=self.TEXT, outline="")
-        elif state == "error":
-            c.create_text(mx, my, text="!", fill=self.TEXT, font=self._f(10, "bold"))
-        elif state == "mirroring":
-            c.create_oval(mx - 4, my - 4, mx + 4, my + 4, fill=self.TEXT, outline="")
-        else:
-            c.create_oval(mx - 4, my - 4, mx + 4, my + 4, outline=self.MUTED, width=1.5)
-        c.create_text(mx + 10, my, text=text, anchor="w", font=font,
-                      fill=self.MUTED if state == "idle" else self.TEXT)
-
-    def refresh_now(self) -> None:
-        snap = self.engine.snapshot()
-        state = "paused" if snap.paused else snap.state
-        if self._shown.get("chip") != state:
-            self._shown["chip"] = state
-            self._draw_chip(state)
-
-        if snap.name:
-            title, artist = snap.name, snap.artist
-        elif state == "paused":
-            title, artist = "Paused", "Resume to mirror again"
-        elif state == "error":
-            title, artist = "Not mirroring", snap.note
-        else:
-            title, artist = "Nothing playing", "Waiting for ListenBrainz"
-        self._set("title", self.title_label, text=title)
-        self._set("artist", self.artist_label, text=artist)
-        if snap.note and snap.note != artist:
-            meta = snap.note
-        elif snap.last_poll:
-            meta = "Last checked " + time.strftime("%H:%M:%S", time.localtime(snap.last_poll))
-        else:
-            meta = ""
-        self._set("meta", self.meta_label, text=meta)
-
-        if snap.cover_seq != self._cover_seq:
-            self._cover_seq = snap.cover_seq
-            self.img_cover = None
-            if snap.cover:
-                try:
-                    self.img_cover = tk.PhotoImage(
-                        master=self.root, data=base64.b64encode(snap.cover).decode("ascii"),
-                        format="png",
-                    )
-                except tk.TclError:
-                    self.img_cover = None
-            self.cover_label.configure(image=self.img_cover or self.img_no_cover)
-
-        self.toggle_button.set_images(self.img_play if snap.paused else self.img_pause)
-
-        if not self._settings_open:
-            now = time.time()
-            for i, (name_l, artist_l, when_l) in enumerate(self.recent_rows):
-                if i < len(snap.recent):
-                    name, artist, ts = snap.recent[i]
-                    vals = (name, artist, ago(ts, now))
-                else:
-                    vals = ("", "", "")
-                self._set(f"r{i}n", name_l, text=vals[0])
-                self._set(f"r{i}a", artist_l, text=vals[1])
-                self._set(f"r{i}w", when_l, text=vals[2])
-            empty = not snap.recent
-            if self._shown.get("empty") != empty:
-                self._shown["empty"] = empty
-                if empty:
-                    self.recent_empty.pack(anchor="w")
-                else:
-                    self.recent_empty.pack_forget()
+            d.close()
+    except Exception:
+        return False
 
 
 def run_app(
@@ -1596,8 +1851,10 @@ def run_app(
         log.error("no display available for UI: %s", exc)
         return 1
     root.withdraw()
+    from .window import StatusWindow  # needs this module fully loaded
+
     app = StatusWindow(root, engine, log, holder)
-    state_lock = threading.Lock()
+    state_lock = threading.RLock()  # a signal can interrupt shutdown() itself
     stopped = threading.Event()
 
     def shutdown(*_args: Any) -> None:
@@ -1624,7 +1881,11 @@ def run_app(
             holder["tray"] = tray
             holder["can_hide"] = True
             tray.start()
+            if not stopped.is_set():
+                raise RuntimeError("the tray icon stopped")
         except Exception as exc:
+            if stopped.is_set():
+                return  # noise from tearing the icon down on quit
             log.warning("tray unavailable (%s); running tkinter window only", exc)
             holder["tray"] = None
             holder["can_hide"] = False
@@ -1639,6 +1900,14 @@ def run_app(
         holder["show"] = True
     if use_tray:
         threading.Thread(target=tray_worker, name="tray", daemon=True).start()
+
+        def check_tray() -> None:
+            # Panels can come up later than we do at login, so give it time.
+            if not stopped.is_set() and not tray_host_available():
+                log.warning("no system tray found; showing the window instead")
+                holder["show"] = True
+
+        root.after(15_000, check_tray)
 
     engine_thread = threading.Thread(target=engine.run, name="engine", daemon=True)
     engine_thread.start()
@@ -1703,7 +1972,7 @@ def main(argv: list[str] | None = None) -> int:
     log = logging.getLogger("ghost-tray")
     log.setLevel(logging.INFO)
     log.propagate = False
-    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%H:%M:%S")
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S")
 
     try:
         file_handler = logging.handlers.RotatingFileHandler(

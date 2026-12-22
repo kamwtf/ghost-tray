@@ -16,7 +16,7 @@
     <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white">
     <img alt="Spotify Free and Premium" src="https://img.shields.io/badge/Spotify-Free%20%26%20Premium-1db954?style=flat-square&logo=spotify&logoColor=white">
   </p>
-  <img src="assets/screenshot.png" alt="ghost-tray black-and-white window: mirroring with album cover, paused, and the settings panel" width="720">
+  <img src="assets/screenshot.png" alt="ghost-tray window: a mirrored song with its cover, the connection steps when Spotify is closed, and the history" width="720">
 </div>
 
 ---
@@ -58,7 +58,7 @@ The installer is interactive: it asks whether to keep, replace, rebuild or remov
 
 After it finishes:
 
-1. Set `listenbrainz_user` in `~/.config/ghost-tray/config.json` (or use the status window's **Settings** panel).
+1. Enter your ListenBrainz username in the window that opens (or set `listenbrainz_user` in `~/.config/ghost-tray/config.json`).
 2. Restart Spotify once so Spicetify loads `ghost-bridge.js`.
 3. Start the service if it isn't running yet:
 
@@ -74,7 +74,7 @@ After it finishes:
 - **Real playback, real history.** Spotify's own client streams the track, so play counts, presence and Wrapped reflect real listening.
 - **ListenBrainz only.** No Last.fm and no extra scrobbler credentials. A user token is optional.
 - **Localhost bridge.** The Python app listens on `127.0.0.1:9100`; the Spicetify extension polls it and drives `Spicetify.Player` inside Spotify.
-- **Matte black-and-white glass window** (frosted, Glass Mint style). The mirrored track with its album cover (from Deezer's public search, no account or key; falls back to Spotify's own cover), your five most recent ListenBrainz tracks, and matte glass Pause, Settings and Quit buttons. Settings apply immediately, no restart. It idles at well under 1% CPU.
+- **Cover-first window.** Big album art (from Deezer's public search, no account or key; falls back to Spotify's own cover) with live progress, a history of what was mirrored or skipped and why, a mini bar, and **Wrong song?** to correct a match for good. When something breaks, it shows exactly which step failed.
 - **Tray controls.** A glass ghost: bright = mirroring, dim = idle, pause badge = paused, ! badge = error. Menu: **Open window**, **Pause/Resume**, **Quit**. Quit pauses Spotify before exiting.
 - **Plays nice with re-runs.** Existing Spotify, Spicetify, adblock, app files or config are detected before setup touches them.
 - **Safe by default.** Mirrors silently at 0% volume, starts 2 s in, and skips clips shorter than 10 s; all adjustable.
@@ -90,7 +90,7 @@ Music app  ──▶  ListenBrainz  ──▶  ghost-tray  ◀──▶  127.0.0
 1. **ListenBrainz** tells ghost-tray what you are playing now, plus a few recent listens to cover track changes.
 2. **ghost-tray** finds a matching track in Spotify using Spotify's internal `searchTracks` GraphQL query, sent to the extension.
 3. **ghost-bridge.js** long-polls `/poll` (the request waits until there is a command, so it is idle between tracks), calls `Spicetify.Player.playUri` / `seek` / `pause`, and reports results back to `/reply`.
-4. When no music is playing on ListenBrainz for a while, ghost-tray pauses the active Spotify client.
+4. On every check ghost-tray also asks Spotify what is really playing. It pauses when the song ends or ListenBrainz goes quiet, and steps aside if you put on something else yourself.
 
 ## Configuration
 
@@ -100,11 +100,12 @@ Config lives at `~/.config/ghost-tray/config.json` and can be edited there or li
 |---|---|---|
 | `listenbrainz_user` | — | ListenBrainz username (required) |
 | `listenbrainz_token` | `""` | Optional ListenBrainz user token |
-| `bridge_url` | `http://127.0.0.1:9100` | Local address shared with `ghost-bridge.js` |
+| `bridge_url` | `http://127.0.0.1:9100` | Local address shared with `ghost-bridge.js`; re-run `setup.sh` after changing it |
 | `poll_interval` | `5` | Seconds between ListenBrainz polls (minimum 1) |
 | `min_track_seconds` | `10` | Skip Spotify tracks shorter than this (0 = never skip) |
 | `lead_in_seconds` | `2` | Start position inside the mirrored track (0 = from the start) |
-| `volume_percent` | `0` | Spotify volume while mirroring (0 = silent) |
+| `volume_percent` | `0` | Spotify volume while mirroring (0 = silent); your own volume is restored afterwards |
+| `bridge_token` | set by setup | Secret shared with `ghost-bridge.js`; leave it alone |
 
 ## Quick checks
 
@@ -121,7 +122,7 @@ tail -n 50 ~/.config/ghost-tray/ghost-tray.log
 ```
 
 - **Tray icon missing?** Launch the app again with `cd ~/.local/share/ghost-tray && venv/bin/python -m ghost_tray` — it opens the running window instead of starting a second copy.
-- **Spotify updated?** Re-run the edition's `setup.sh` (or `spicetify backup apply`) and restart Spotify through `spotify-adblock`.
+- **Spotify updated?** Re-run the edition's `setup.sh` and restart Spotify through `spotify-adblock`.
 - **Something stuck?** `systemctl --user restart ghost-tray.service`, then check `/health`.
 
 Each edition's [EXPLANATION.md](linux-mint/EXPLANATION.md) has a plain-English walkthrough, troubleshooting table and every command.
@@ -145,6 +146,17 @@ ghost-tray/
     ├── ghost-tray.service
     ├── README.md
     └── EXPLANATION.md
+```
+
+## Development
+
+The app, extension and service file are the same in both editions. Edit them in
+`linux-mint/`, then copy them across and run the tests (they use a fake
+ListenBrainz and a fake Spotify):
+
+```bash
+tools/sync-editions.sh
+cd tests && python3 -m unittest
 ```
 
 ## Notes

@@ -7,10 +7,10 @@ Mirrors whatever is actually playing on another app (via ListenBrainz "playing n
 ## How to use it — the short version
 
 1. **Install.** Open a terminal in this folder and run `./setup.sh`. It installs the packages, Spotify, Spicetify, the ghost-bridge extension, and adblock, builds the app environment, creates the config, and enables the background service.
-2. **Fill the config.** Open `~/.config/ghost-tray/config.json` in a text editor and set `listenbrainz_user` to your ListenBrainz username. Save.
+2. **Enter your username.** The ghost-tray window opens by itself the first time; type your ListenBrainz username and press **Save**. (Or set `listenbrainz_user` in `~/.config/ghost-tray/config.json`.)
 3. **Restart Spotify once** so Spicetify loads `ghost-bridge.js`.
-4. **Start it.** `systemctl --user start ghost-tray.service`. It now starts by itself at every login.
-5. **Use it.** Play music in your other app like normal. Within ~5 seconds the Spotify desktop client starts the same track silently (volume 0). When you stop listening, it pauses. That's it.
+4. **That's all.** It now starts by itself at every desktop login. To start it by hand: `systemctl --user start ghost-tray.service`.
+5. **Use it.** Play music in your other app like normal. Within ~5 seconds the Spotify desktop client starts the same track silently (volume 0). When you stop listening, it pauses and your own Spotify volume comes back. That's it.
 
 Launch Spotify with `spotify-adblock` (or its menu entry) to keep it ad-free; the mirror works either way.
 
@@ -22,11 +22,11 @@ Launch Spotify with `spotify-adblock` (or its menu entry) to keep it ad-free; th
 
 ## What setup.sh does on Mint
 
-- `apt-get install`: `python3`, `python3-venv`, `python3-pip`, `python3-tk`, `curl`, `gnupg`, `ca-certificates`, `git`, `make`, `gcc`.
+- `apt-get install`: `python3`, `python3-venv`, `python3-pip`, `python3-tk`, `python3-gi`, `gir1.2-gtk-3.0`, `gir1.2-ayatanaappindicator3-0.1` (tray menu), `curl`, `gnupg`, `ca-certificates`, `git`, `make`, `gcc`.
 - Adds Spotify's official apt repository and installs `spotify-client`.
-- Installs Spicetify CLI via its installer, copies `ghost-bridge.js` into `~/.config/spicetify/Extensions/` (refreshing the internal search hash from the installed Spotify), registers it, and runs `spicetify backup apply`.
+- Installs Spicetify CLI via its installer, copies `ghost-bridge.js` into `~/.config/spicetify/Extensions/` (refreshing the internal search hash from the installed Spotify), registers it, gives your user group write access to Spotify's program folder (Spicetify needs it), and applies Spicetify.
 - Builds `spotify-adblock` from source with Rust/Cargo into `/usr/local/lib/spotify-adblock.so`, writes `/etc/spotify-adblock/config.toml`, and writes the `/usr/local/bin/spotify-adblock` wrapper.
-- Copies `ghost_tray` to `~/.local/share/ghost-tray/ghost_tray`, creates a venv with `requests`, `pystray`, `Pillow`, adds a ghost-tray launcher to the app menu, writes the config template, installs `ghost-tray.service` under systemd --user, and enables it at login.
+- Copies `ghost_tray` to `~/.local/share/ghost-tray/ghost_tray`, creates a venv with `requests`, `pystray`, `Pillow`, adds a ghost-tray launcher to the app menu, writes the config template, installs `ghost-tray.service` under systemd --user, and starts it with your desktop session (`~/.config/autostart/ghost-tray.desktop`).
 - If Spotify, Spicetify, spotify-adblock, app files, or the config already exist, setup asks whether to keep, reinstall/rebuild, replace, or remove them (use `--yes` to accept defaults).
 
 ## Config keys
@@ -37,20 +37,24 @@ Edit `~/.config/ghost-tray/config.json`:
 |---|---|
 | `listenbrainz_user` | ListenBrainz username (required) |
 | `listenbrainz_token` | optional ListenBrainz user token for authenticated requests |
-| `bridge_url` | local address ghost-tray listens on for the bridge extension (default `http://127.0.0.1:9100`) |
+| `bridge_url` | local address ghost-tray listens on for the bridge extension (default `http://127.0.0.1:9100`); re-run `./setup.sh` after changing it |
 | `poll_interval` | seconds between ListenBrainz polls (default 5, minimum 1) |
 | `min_track_seconds` | skip Spotify tracks shorter than this (default 10, 0 = never skip) |
 | `lead_in_seconds` | start position inside the track (default 2, 0 = from the start) |
-| `volume_percent` | Spotify volume while mirroring (default 0, silent) |
+| `volume_percent` | Spotify volume while mirroring (default 0, silent); your own volume is restored afterwards |
+| `bridge_token` | secret shared with the Spotify extension; written by setup, leave it alone |
 
 ## Day to day
 
 - Tray icon (black and white glass ghost): bright ghost = mirroring, dim ghost = idle, ghost with a pause badge = paused, ghost with a ! badge = error (bridge unavailable or other problem). Menu: Open window, Pause/Resume, Quit. Left-click opens the window where Mint's tray supports activation; the menu's Open window item always does.
-- Status window (black and white): state, current track with its album cover (from Deezer, falling back to Spotify), 5 most recent ListenBrainz tracks, and glass buttons for Pause/Resume, Settings (ListenBrainz username/token, poll interval, track limits, start position, volume) and Quit. The log is in `~/.config/ghost-tray/ghost-tray.log`. Saving settings writes `~/.config/ghost-tray/config.json` and applies them immediately.
+- Window: the song with its cover and progress. **Wrong song?** lets you pick the right Spotify track (remembered for that song) or never mirror it. The buttons at the top open the history, a mini bar and Settings. If something breaks, the window shows each step from your music app to Spotify and which one failed. The log is in `~/.config/ghost-tray/ghost-tray.log`.
 - If the tray icon is missing, open the window with `cd ~/.local/share/ghost-tray && venv/bin/python -m ghost_tray`. If the app is already running, this opens its existing window instead of starting a second copy.
 - Quit pauses Spotify before exiting.
+- The line at the bottom of the window shows whether ListenBrainz and Spotify are connected; click it for details.
+- If you start other music in Spotify yourself, ghost-tray steps aside and leaves it alone. Skipped songs show the reason.
+- A song on repeat is mirrored again once ListenBrainz logs the second play.
 - On Cinnamon/MATE/XFCE the tray icon sits in the notification area; if the tray library is unavailable, the tkinter status window opens by itself.
-- After a Spotify update, re-run `spicetify backup apply` and restart Spotify.
+- After a Spotify update, re-run `./setup.sh` and restart Spotify.
 
 ## Logs and control
 
@@ -64,6 +68,7 @@ curl -s http://127.0.0.1:9100/health   # {"ok":true,"extension_connected":true} 
 
 ## Fixes
 
-- Spotify updated and Spicetify/bridge looks gone, or search starts returning no matches: re-run `./setup.sh` to refresh Spicetify and the extension's search hash, run `spicetify backup apply`, then relaunch Spotify through `spotify-adblock`.
+- Spotify updated and Spicetify/bridge looks gone, or search starts returning no matches: re-run `./setup.sh` to refresh Spicetify and the extension, then relaunch Spotify through `spotify-adblock`.
 - Spotify is flatpak instead of deb: this installer uses the official deb repo; remove the flatpak to avoid two clients.
+- The window says Spotify has an outdated ghost-bridge: re-run `./setup.sh`, then restart Spotify.
 - Change any config value: edit the JSON, then `systemctl --user restart ghost-tray.service`.

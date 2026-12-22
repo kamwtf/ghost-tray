@@ -16,7 +16,9 @@
 // Spotify updates and search stops matching, rerun setup.sh or reinstall.
 
 (async function () {
+  // setup.sh fills these two in from ~/.config/ghost-tray/config.json.
   const BASE = "http://127.0.0.1:9100";
+  const TOKEN = "";
   // /poll is a long-poll: ghost-tray holds it open until it has a command, so
   // the extension is idle between commands. RETRY_MS is only the back-off
   // after an error, or after a quick empty answer from an older ghost-tray.
@@ -51,13 +53,13 @@
     await sleep(i < 300 ? 100 : 1000);
   }
 
-  // Album cover closest to 300 px (shown at 84 px, sharp on HiDPI too).
+  // Album cover closest to 640 px (shown at 352 px).
   function pickImage(sources) {
     let best = null;
     for (const s of sources || []) {
       if (!s || !s.url) continue;
       const w = Number(s.width) || 300;
-      if (!best || Math.abs(w - 300) < Math.abs(best.w - 300)) best = { url: s.url, w };
+      if (!best || Math.abs(w - 640) < Math.abs(best.w - 640)) best = { url: s.url, w };
     }
     return best ? best.url : "";
   }
@@ -88,6 +90,41 @@
     };
   }
 
+  function isPlaying() {
+    try {
+      return Boolean(Spicetify.Player.isPlaying());
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function currentUri() {
+    try {
+      return ((Spicetify.Player.data || {}).item || {}).uri || "";
+    } catch (err) {
+      return "";
+    }
+  }
+
+  // Percent, or null if this Spicetify build can't tell.
+  function getVolume() {
+    try {
+      const v = Spicetify.Player.getVolume();
+      return Number.isFinite(v) ? Math.round(v * 100) : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  async function waitFor(check, ms) {
+    const end = Date.now() + ms;
+    while (!check()) {
+      if (Date.now() >= end) return false;
+      await sleep(50);
+    }
+    return true;
+  }
+
   function getState() {
     let d = {};
     try {
@@ -97,15 +134,6 @@
     }
     const item = d.item || {};
     const dur = item.duration || {};
-    let playing = false;
-    try {
-      playing =
-        typeof Spicetify.Player.isPlaying === "function"
-          ? Boolean(Spicetify.Player.isPlaying())
-          : false;
-    } catch (err) {
-      playing = false;
-    }
     let progress = 0;
     try {
       progress =
@@ -116,7 +144,8 @@
       progress = 0;
     }
     return {
-      playing,
+      playing: isPlaying(),
+      volume: getVolume(),
       uri: item.uri || null,
       name: item.name || null,
       artist: (item.artists || []).map((a) => a.name).filter(Boolean).join(", ") || null,
@@ -153,6 +182,13 @@
       const q = params.q || "";
       if (!q) return { ok: false, error: "missing q" };
       const r = await searchTracks(q, MAX_RESULTS);
+      // A rejected query (e.g. an outdated hash after a Spotify update) must
+      // not look like "no such track".
+      const errors = (r && r.errors) || [];
+      if (!r || !r.data || !r.data.searchV2) {
+        const why = errors[0] && errors[0].message;
+        return { ok: false, error: "Spotify rejected the search" + (why ? ": " + why : "") };
+      }
       const raw =
         (r &&
           r.data &&
@@ -171,9 +207,16 @@
       const uri = params.uri;
       const position = Number(params.position_ms || 0);
       if (!uri) return { ok: false, error: "missing uri" };
+      const before = currentUri();
       await Promise.resolve(Spicetify.Player.playUri(uri));
-      if (Number.isFinite(position) && position > 0) {
-        await sleep(350);
+      // Seek only once the new track is loaded, or the old one gets the seek.
+      // Spotify may load a regional copy under another URI.
+      const loaded = await waitFor(() => {
+        const now = currentUri();
+        return now === uri || (now !== before && now.startsWith("spotify:track:"));
+      }, 4000);
+      if (loaded && Number.isFinite(position) && position > 0) {
+        await waitFor(isPlaying, 1500);
         try {
           Spicetify.Player.seek(Math.round(position));
         } catch (err) {
@@ -189,11 +232,14 @@
       } catch (err) {
         image = "";
       }
-      return { ok: true, data: { uri, image } };
+      return { ok: true, data: { uri, image, loaded } };
     }
 
     if (cmd.cmd === "pause") {
       Spicetify.Player.pause();
+      if (!(await waitFor(() => !isPlaying(), 1500))) {
+        return { ok: false, error: "Spotify kept playing" };
+      }
       return { ok: true, data: {} };
     }
 
@@ -215,7 +261,7 @@
 
   async function sendReply(reply) {
     try {
-      await fetch(BASE + "/reply", {
+      await fetch(BASE + "/reply?token=" + encodeURIComponent(TOKEN), {
         method: "POST",
         headers: { "Content-Type": "text/plain;charset=UTF-8" },
         body: JSON.stringify(reply),
@@ -230,7 +276,10 @@
       const started = Date.now();
       let delay = 0;
       try {
-        const res = await fetch(BASE + "/poll?wait=" + POLL_WAIT_S, { cache: "no-store" });
+        const res = await fetch(
+          BASE + "/poll?wait=" + POLL_WAIT_S + "&token=" + encodeURIComponent(TOKEN),
+          { cache: "no-store" }
+        );
         if (!res.ok) throw new Error("HTTP " + res.status);
         if (!connected) {
           connected = true;
