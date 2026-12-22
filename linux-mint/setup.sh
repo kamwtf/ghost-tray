@@ -49,7 +49,8 @@ choose() {
 }
 
 # ---------------------------------------------------------------- 1. system packages
-PKGS=(python3 python3-venv python3-pip python3-tk curl gnupg ca-certificates git make gcc)
+PKGS=(python3 python3-venv python3-pip python3-tk python3-gi gir1.2-gtk-3.0
+  gir1.2-ayatanaappindicator3-0.1 curl gnupg ca-certificates git make gcc)
 if command -v apt-get >/dev/null 2>&1; then
   say "installing system packages: ${PKGS[*]}"
   $SUDO apt-get update
@@ -96,7 +97,132 @@ else
   install_spotify
 fi
 
-# ---------------------------------------------------------------- 3. Spicetify
+# ---------------------------------------------------------------- 3. config
+# Before Spicetify: the extension needs the bridge address and secret from it.
+install -d "$CFG_DIR"
+write_config_template() {
+  cat >"$CFG_FILE" <<'JSON'
+{
+  "listenbrainz_user": "",
+  "listenbrainz_token": "",
+  "bridge_url": "http://127.0.0.1:9100",
+  "poll_interval": 5.0,
+  "min_track_seconds": 10.0,
+  "lead_in_seconds": 2.0,
+  "volume_percent": 0,
+  "bridge_token": ""
+}
+JSON
+  chmod 600 "$CFG_FILE"
+}
+
+migrate_config() {
+  python3 - "$CFG_FILE" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+except Exception as exc:
+    print(f"cannot read/parse {path}: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+if not isinstance(cfg, dict):
+    print(f"{path}: top-level JSON must be an object", file=sys.stderr)
+    raise SystemExit(1)
+
+defaults = {
+    "listenbrainz_user": "",
+    "listenbrainz_token": "",
+    "bridge_url": "http://127.0.0.1:9100",
+    "poll_interval": 5.0,
+    "min_track_seconds": 10.0,
+    "lead_in_seconds": 2.0,
+    "volume_percent": 0,
+}
+obsolete = (
+    "lastfm_api_key",
+    "lastfm_user",
+    "spotify_client_id",
+    "spotify_client_secret",
+    "spotify_redirect_uri",
+    "device_name",
+    "log_lines",
+)
+changed = False
+for old in obsolete:
+    if old in cfg:
+        cfg.pop(old)
+        changed = True
+for key, value in defaults.items():
+    if key not in cfg:
+        cfg[key] = value
+        changed = True
+if changed:
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+    print(f"migrated {path}")
+PY
+}
+
+if [[ ! -f "$CFG_FILE" ]]; then
+  say "writing config template: $CFG_FILE"
+  write_config_template
+else
+  c="$(choose "Config already exists at $CFG_FILE. [K]eep (and add any new keys/migrate old last.fm keys) / [R]eplace with a fresh template? [K]" k kr)"
+  if [[ "$c" == "r" ]]; then
+    say "replacing config: $CFG_FILE"
+    write_config_template
+  else
+    say "keeping existing config: $CFG_FILE"
+    migrate_config || warn "could not migrate config; edit $CFG_FILE by hand"
+    chmod 600 "$CFG_FILE" 2>/dev/null || true
+  fi
+fi
+
+# The secret that proves requests to the local bridge come from our extension.
+BRIDGE_INFO="$(python3 - "$CFG_FILE" <<'PY'
+import json
+import os
+import secrets
+import sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as fh:
+    cfg = json.load(fh)
+if not str(cfg.get("bridge_token") or "").strip():
+    cfg["bridge_token"] = secrets.token_urlsafe(24)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+print(str(cfg.get("bridge_url") or "http://127.0.0.1:9100").rstrip("/"))
+print(cfg["bridge_token"])
+PY
+)" || die "$CFG_FILE is not valid JSON; fix it, or re-run and choose to replace it"
+BRIDGE_URL="${BRIDGE_INFO%%$'\n'*}"
+BRIDGE_TOKEN="${BRIDGE_INFO##*$'\n'}"
+
+# ---------------------------------------------------------------- 4. Spicetify
+SPICETIFY_CFG="$HOME/.config/spicetify"
+
+# Put Spotify back to normal and move the user's Spicetify folder aside.
+retire_spicetify() {
+  local kept
+  "$SPICETIFY" restore \
+    || warn "could not restore Spotify; reinstall Spotify if it still looks modified"
+  remove_spicetify
+  if [[ -d "$SPICETIFY_CFG" ]]; then
+    kept="${SPICETIFY_CFG}.backup-$(date +%Y%m%d-%H%M%S)"
+    mv "$SPICETIFY_CFG" "$kept"
+    say "your themes and settings were kept in $kept"
+  fi
+}
+
 find_spicetify() {
   local p=""
   p="$(command -v spicetify || true)"
@@ -115,9 +241,11 @@ install_spicetify() {
     || warn "spicetify installer failed; see https://spicetify.app/docs/getting-started"
 }
 
+# Removes the program only. Themes, extensions and settings live in
+# ~/.config/spicetify and are left alone.
 remove_spicetify() {
-  say "removing spicetify"
-  rm -rf "$HOME/.spicetify" "$HOME/.config/spicetify" "$HOME/.local/bin/spicetify"
+  say "removing the spicetify program"
+  rm -rf "$HOME/.spicetify" "$HOME/.local/bin/spicetify"
   if [[ -e /usr/local/bin/spicetify ]]; then
     $SUDO rm -f /usr/local/bin/spicetify || true
   fi
@@ -129,14 +257,14 @@ if [[ -n "$SPICETIFY" || -d "$HOME/.config/spicetify" ]]; then
     say "Spicetify config found but the CLI is missing; reinstalling it"
     install_spicetify
   else
-    c="$(choose "Spicetify already installed (${SPICETIFY}). [K]eep / [R]einstall / [X] remove? [K]" k krx)"
+    c="$(choose "Spicetify already installed (${SPICETIFY}). [K]eep / [R]einstall (keeps themes and settings) / [X] remove (moves them to a backup)? [K]" k krx)"
     case "$c" in
       r)
         remove_spicetify
         install_spicetify
         ;;
       x)
-        remove_spicetify
+        retire_spicetify
         ;;
       *)
         say "keeping existing Spicetify"
@@ -148,53 +276,119 @@ else
 fi
 
 SPICETIFY="$(find_spicetify)"
-if [[ "$SPOTIFY_SKIPPED" != "1" && -n "$SPICETIFY" ]]; then
-  EXT_DIR="$HOME/.config/spicetify/Extensions"
-  if [[ -f "$REPO_DIR/ghost-bridge.js" ]]; then
-    install -d "$EXT_DIR"
-    SPOTIFY_PATH="$(awk -F= '/^spotify_path/{gsub(/[[:space:]]/,"",$2); print $2}' "$HOME/.config/spicetify/config-xpui.ini" 2>/dev/null || true)"
-    [[ -z "$SPOTIFY_PATH" ]] && SPOTIFY_PATH="/usr/share/spotify"
-    SEARCH_FILE="$SPOTIFY_PATH/Apps/xpui/xpui-routes-search.js"
-    SEARCH_HASH=""
-    if [[ -f "$SEARCH_FILE" ]]; then
-      SEARCH_HASH="$(sed -nE 's/.*"searchTracks","query","([0-9a-f]{64})".*/\1/p' "$SEARCH_FILE" | head -n1)"
+EXT_DIR="$SPICETIFY_CFG/Extensions"
+
+find_spotify_dir() {
+  local p
+  p="$(sed -nE 's/^spotify_path[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' \
+    "$SPICETIFY_CFG/config-xpui.ini" 2>/dev/null | head -n1 || true)"
+  for p in "$p" /usr/share/spotify /opt/spotify; do
+    if [[ -n "$p" && -d "$p/Apps" ]]; then
+      printf '%s' "$p"
+      return 0
     fi
-    if [[ -n "$SEARCH_HASH" ]]; then
-      python3 - "$REPO_DIR/ghost-bridge.js" "$EXT_DIR/ghost-bridge.js" "$SEARCH_HASH" <<'PY'
-import re, sys
-src, dst, new_hash = sys.argv[1:4]
-text = open(src, encoding="utf-8").read()
-text = re.sub(
-    r'(const DEFAULT_SEARCH_TRACKS_HASH\s*=\s*")[0-9a-f]{64}(")',
-    lambda m: m.group(1) + new_hash + m.group(2),
-    text,
-    count=1,
-)
-open(dst, "w", encoding="utf-8").write(text)
-PY
-      say "installed ghost-bridge.js extension into $EXT_DIR (search hash from Spotify)"
-    else
-      install -m 0644 "$REPO_DIR/ghost-bridge.js" "$EXT_DIR/ghost-bridge.js"
-      say "installed ghost-bridge.js extension into $EXT_DIR (built-in search hash)"
-    fi
-    if [[ ! -f "$HOME/.config/spicetify/config-xpui.ini" ]] \
-      || ! grep -q "ghost-bridge.js" "$HOME/.config/spicetify/config-xpui.ini"; then
-      "$SPICETIFY" config extensions ghost-bridge.js >/dev/null 2>&1 \
-        || warn "could not register ghost-bridge.js in spicetify config"
-    fi
-  else
-    warn "ghost-bridge.js missing from source folder; tray app will not be able to control Spotify"
+  done
+}
+
+# Spicetify runs as you, but the package belongs to root. Give your own group
+# write access to just the two places it changes. A Spotify update resets this.
+make_spotify_writable() {
+  local dir="$1" group
+  if [[ -w "$dir" && -w "$dir/Apps" ]] \
+    && [[ -z "$(find "$dir/Apps" ! -writable -print -quit 2>/dev/null)" ]]; then
+    return 0
   fi
-  say "applying spicetify (backup + apply) with $SPICETIFY"
-  "$SPICETIFY" backup apply \
-    || warn "spicetify backup apply failed; launch Spotify once, then run: spicetify backup apply"
-elif [[ "$SPOTIFY_SKIPPED" == "1" ]]; then
+  group="$(id -gn)"
+  say "letting Spicetify change $dir (write access for group $group)"
+  $SUDO chgrp "$group" "$dir" && $SUDO chmod g+rwx "$dir" \
+    && $SUDO chgrp -R "$group" "$dir/Apps" && $SUDO chmod -R g+rwX "$dir/Apps" \
+    || warn "could not make $dir writable; spicetify will probably fail"
+}
+
+# The hash of Spotify's own search query, if this Spotify version exposes it.
+search_hash() {
+  local file="$1/Apps/xpui/xpui-routes-search.js"
+  if [[ -f "$file" ]]; then
+    sed -nE 's/.*"searchTracks","query","([0-9a-f]{64})".*/\1/p' "$file" | head -n1
+  fi
+}
+
+# Copy the extension with this machine's bridge address, secret and hash.
+install_extension() {
+  install -d "$EXT_DIR"
+  BRIDGE_URL="$BRIDGE_URL" BRIDGE_TOKEN="$BRIDGE_TOKEN" SEARCH_HASH="$1" \
+    python3 - "$REPO_DIR/ghost-bridge.js" "$EXT_DIR/ghost-bridge.js" <<'PY'
+import json
+import os
+import re
+import sys
+
+src, dst = sys.argv[1:3]
+text = open(src, encoding="utf-8").read()
+values = {
+    "BASE": os.environ["BRIDGE_URL"],
+    "TOKEN": os.environ["BRIDGE_TOKEN"],
+    "DEFAULT_SEARCH_TRACKS_HASH": os.environ["SEARCH_HASH"],
+}
+for name, value in values.items():
+    if value:
+        text, count = re.subn(
+            rf'(const {name}\s*=\s*)"[^"]*"',
+            lambda m: m.group(1) + json.dumps(value),
+            text,
+            count=1,
+        )
+        if not count:
+            raise SystemExit(f"{name} not found in {src}")
+if os.path.exists(dst):
+    os.unlink(dst)
+fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(text)
+PY
+}
+
+# "backup apply" refuses to run on a Spotify that is already modified, which is
+# the normal case when updating; a plain "apply" then installs the new files.
+apply_spicetify() {
+  "$SPICETIFY" backup apply || "$SPICETIFY" apply
+}
+
+if [[ "$SPOTIFY_SKIPPED" == "1" ]]; then
   warn "Spotify was removed; skipping spicetify apply and ghost-bridge extension"
 elif [[ -z "$SPICETIFY" ]]; then
   warn "Spicetify is not installed; ghost-bridge extension was not installed and the tray app cannot control Spotify"
+elif [[ ! -f "$REPO_DIR/ghost-bridge.js" ]]; then
+  warn "ghost-bridge.js missing from source folder; tray app will not be able to control Spotify"
+else
+  SPOTIFY_DIR="$(find_spotify_dir)"
+  if [[ -n "$SPOTIFY_DIR" ]]; then
+    make_spotify_writable "$SPOTIFY_DIR"
+  else
+    warn "could not find Spotify's program folder"
+  fi
+  HASH="$(search_hash "$SPOTIFY_DIR")"
+  install_extension "$HASH"
+  say "installed ghost-bridge.js extension into $EXT_DIR"
+  if ! grep -q "ghost-bridge.js" "$SPICETIFY_CFG/config-xpui.ini" 2>/dev/null; then
+    "$SPICETIFY" config extensions ghost-bridge.js >/dev/null 2>&1 \
+      || warn "could not register ghost-bridge.js in spicetify config"
+  fi
+  say "applying spicetify with $SPICETIFY"
+  if apply_spicetify; then
+    # Spotify's files are only unpacked by the first apply, so look again.
+    NEW_HASH="$(search_hash "$SPOTIFY_DIR")"
+    if [[ -n "$NEW_HASH" && "$NEW_HASH" != "$HASH" ]]; then
+      install_extension "$NEW_HASH"
+      "$SPICETIFY" apply || warn "spicetify apply failed; run: spicetify apply"
+    fi
+  else
+    warn "SPICETIFY FAILED, so ghost-tray cannot control Spotify yet."
+    warn "Open Spotify once, log in, close it, then run ./setup.sh again."
+  fi
 fi
 
-# ---------------------------------------------------------------- 4. spotify-adblock (built from source)
+# ---------------------------------------------------------------- 5. spotify-adblock (built from source)
 cargo_is_new_enough() {
   local cargo="$1" ver major minor
   ver="$("$cargo" --version 2>/dev/null | awk '{print $2}')" || return 1
@@ -294,7 +488,7 @@ else
   build_adblock || true
 fi
 
-# ---------------------------------------------------------------- 5. app files
+# ---------------------------------------------------------------- 6. app files
 [[ -f "$REPO_DIR/ghost_tray/app.py" ]] \
   || die "run setup.sh from the ghost-tray source folder"
 install -d "$APP_DIR" "$CFG_DIR" "$UNIT_DIR"
@@ -317,19 +511,25 @@ for doc in README.md EXPLANATION.md ghost-bridge.js; do
   fi
 done
 
-# ---------------------------------------------------------------- 6. venv
-if [[ ! -x "$APP_DIR/venv/bin/python" ]]; then
+# ---------------------------------------------------------------- 7. venv
+# It must see the system packages: the tray menu needs GTK's Python bindings,
+# which pip can't provide. Older versions made one without, so rebuild those.
+if [[ ! -x "$APP_DIR/venv/bin/python" ]] \
+  || ! grep -qi '^include-system-site-packages *= *true' "$APP_DIR/venv/pyvenv.cfg"; then
   say "creating venv at $APP_DIR/venv"
-  python3 -m venv "$APP_DIR/venv"
+  # The distro's own Python: a pyenv/conda one would not find those packages.
+  "${PYTHON:-/usr/bin/python3}" -m venv --clear --system-site-packages "$APP_DIR/venv"
 else
   say "reusing existing venv at $APP_DIR/venv"
 fi
 "$APP_DIR/venv/bin/pip" install --quiet --upgrade pip wheel
-"$APP_DIR/venv/bin/pip" install --quiet requests pystray Pillow
+"$APP_DIR/venv/bin/pip" install --quiet -r "$REPO_DIR/requirements.txt"
+"$APP_DIR/venv/bin/python" -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' 2>/dev/null \
+  || warn "GTK bindings missing; the tray icon will have no menu"
 "$APP_DIR/venv/bin/python" -c 'import tkinter' \
   || die "tkinter missing; install: sudo apt-get install -y python3-tk"
 
-# ---------------------------------------------------------------- 6b. app menu launcher
+# ---------------------------------------------------------------- 7b. app menu launcher
 # A .desktop entry so ghost-tray shows up in the desktop's app menu. Launching
 # it while the service runs just opens the running app's window.
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -378,120 +578,42 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 say "added ghost-tray to the app menu ($DESKTOP_FILE)"
 
-# ---------------------------------------------------------------- 7. config
-write_config_template() {
-  cat >"$CFG_FILE" <<'JSON'
-{
-  "listenbrainz_user": "",
-  "listenbrainz_token": "",
-  "bridge_url": "http://127.0.0.1:9100",
-  "poll_interval": 5.0,
-  "min_track_seconds": 10.0,
-  "lead_in_seconds": 2.0,
-  "volume_percent": 0
-}
-JSON
-  chmod 600 "$CFG_FILE"
-}
-
-migrate_config() {
-  python3 - "$CFG_FILE" <<'PY'
-import json
-import sys
-
-path = sys.argv[1]
-try:
-    with open(path, "r", encoding="utf-8") as fh:
-        cfg = json.load(fh)
-except Exception as exc:
-    print(f"cannot read/parse {path}: {exc}", file=sys.stderr)
-    raise SystemExit(1)
-if not isinstance(cfg, dict):
-    print(f"{path}: top-level JSON must be an object", file=sys.stderr)
-    raise SystemExit(1)
-
-defaults = {
-    "listenbrainz_user": "",
-    "listenbrainz_token": "",
-    "bridge_url": "http://127.0.0.1:9100",
-    "poll_interval": 5.0,
-    "min_track_seconds": 10.0,
-    "lead_in_seconds": 2.0,
-    "volume_percent": 0,
-}
-obsolete = (
-    "lastfm_api_key",
-    "lastfm_user",
-    "spotify_client_id",
-    "spotify_client_secret",
-    "spotify_redirect_uri",
-    "device_name",
-    "log_lines",
-)
-changed = False
-for old in obsolete:
-    if old in cfg:
-        cfg.pop(old)
-        changed = True
-for key, value in defaults.items():
-    if key not in cfg:
-        cfg[key] = value
-        changed = True
-if changed:
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, indent=2)
-        fh.write("\n")
-    print(f"migrated {path}")
-PY
-}
-
-if [[ ! -f "$CFG_FILE" ]]; then
-  say "writing config template: $CFG_FILE"
-  write_config_template
-else
-  c="$(choose "Config already exists at $CFG_FILE. [K]eep (and add any new keys/migrate old last.fm keys) / [R]eplace with a fresh template? [K]" k kr)"
-  if [[ "$c" == "r" ]]; then
-    say "replacing config: $CFG_FILE"
-    write_config_template
-  else
-    say "keeping existing config: $CFG_FILE"
-    migrate_config || warn "could not migrate config; edit $CFG_FILE by hand"
-    chmod 600 "$CFG_FILE" 2>/dev/null || true
-  fi
-fi
-
-# ---------------------------------------------------------------- 8. systemd unit
+# ---------------------------------------------------------------- 8. start with the desktop
+# Older versions started at boot, before there was a display to draw on.
+systemctl --user disable ghost-tray.service >/dev/null 2>&1 || true
 install -m 0644 "$REPO_DIR/ghost-tray.service" "$UNIT_DIR/ghost-tray.service"
 systemctl --user daemon-reload
 systemctl --user enable ghost-tray.service
-loginctl enable-linger "$USER" >/dev/null 2>&1 || true
-
-# ---------------------------------------------------------------- 9. gate the first start
-configured=0
-if "$APP_DIR/venv/bin/python" - "$CFG_FILE" <<'PY'
-import json
-import sys
-
-cfg = json.load(open(sys.argv[1], encoding="utf-8"))
-ok = bool(str(cfg.get("listenbrainz_user") or "").strip())
-sys.exit(0 if ok else 1)
-PY
-then
-  configured=1
+AUTOSTART_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+install -d "$AUTOSTART_DIR"
+cat >"$AUTOSTART_DIR/ghost-tray.desktop" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=ghost-tray
+Comment=Start the ghost-tray service with the desktop
+Exec=sh -c "systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE; systemctl --user reset-failed ghost-tray.service; systemctl --user start ghost-tray.service"
+NoDisplay=true
+Terminal=false
+DESKTOP
+if [[ -e "/var/lib/systemd/linger/$(id -un)" ]]; then
+  say "note: older versions turned on 'lingering' for your account. ghost-tray no longer needs it;"
+  say "      if nothing else does, turn it off with: loginctl disable-linger"
 fi
 
-if [[ "$configured" == "1" ]]; then
-  say "config present; restarting service"
-  systemctl --user restart ghost-tray.service
+# ---------------------------------------------------------------- 9. start now
+if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+  systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY \
+    XDG_CURRENT_DESKTOP XDG_SESSION_TYPE 2>/dev/null || true
+  systemctl --user reset-failed ghost-tray.service >/dev/null 2>&1 || true
+  systemctl --user restart ghost-tray.service \
+    || warn "could not start ghost-tray; see: journalctl --user -u ghost-tray.service"
+  say "ghost-tray is running. If no username is set yet, its window opens so you can enter it."
 else
-  say "service enabled, not started yet. Finish these steps:"
-  say "  1. edit $CFG_FILE (set listenbrainz_user)"
-  say "  2. launch Spotify (restart it once so the ghost-bridge extension loads)"
-  say "  3. systemctl --user start ghost-tray.service"
+  say "no desktop session here; ghost-tray starts at your next desktop login"
 fi
 
 say "done. app=$APP_DIR config=$CFG_FILE"
-say "restart Spotify once so Spicetify loads ghost-bridge.js; check with: curl -s http://127.0.0.1:9100/health"
+say "restart Spotify once so Spicetify loads ghost-bridge.js; check with: curl -s $BRIDGE_URL/health"
 if [[ "$SPOTIFY_SKIPPED" != "1" ]]; then
   say "adblock note: launch Spotify with 'spotify-adblock' so the wrapper and Spicetify both stick."
 fi

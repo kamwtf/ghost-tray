@@ -37,17 +37,18 @@ The script:
 1. Installs system packages.
 2. Installs Spotify (official apt repo), Spicetify, and spotify-adblock.
 3. Copies `ghost-bridge.js` into `~/.config/spicetify/Extensions/`, registers it
-   in Spicetify, and runs `spicetify backup apply`.
+   in Spicetify, lets your user group write to Spotify's program folder, and
+   applies Spicetify.
 4. Copies the tray app to `~/.local/share/ghost-tray`, builds its Python venv,
    and adds ghost-tray to your app menu (Sound & Video).
-5. Creates the config file and enables the `ghost-tray.service` user service.
+5. Creates the config file and starts `ghost-tray.service` with your desktop.
 
 **If something is already installed**, setup asks what to do:
 
 | Prompt | Choices |
 |---|---|
 | Spotify already installed | `k` keep · `r` reinstall · `x` remove and skip |
-| Spicetify already installed | `k` keep · `r` reinstall · `x` remove |
+| Spicetify already installed | `k` keep · `r` reinstall (keeps themes) · `x` remove (moves your themes to a backup folder) |
 | spotify-adblock already installed | `k` keep · `r` rebuild · `x` remove |
 | App files already installed | `r` replace · `k` keep |
 | Config already exists | `k` keep (migrates old keys) · `r` replace with fresh template |
@@ -91,7 +92,8 @@ Example:
   "poll_interval": 5.0,
   "min_track_seconds": 10.0,
   "lead_in_seconds": 2.0,
-  "volume_percent": 0
+  "volume_percent": 0,
+  "bridge_token": "(filled in by setup)"
 }
 ```
 
@@ -103,11 +105,12 @@ Save the file (`Ctrl+O`, Enter, then `Ctrl+X` in nano).
 |---|---|
 | `listenbrainz_user` | Your ListenBrainz username (required) |
 | `listenbrainz_token` | Optional ListenBrainz user token from https://listenbrainz.org/settings/ ; leave empty normally |
-| `bridge_url` | local address ghost-tray listens on for the bridge extension (default `http://127.0.0.1:9100`) |
+| `bridge_url` | local address ghost-tray listens on for the bridge extension (default `http://127.0.0.1:9100`); re-run `./setup.sh` after changing it |
 | `poll_interval` | Seconds between ListenBrainz checks (default 5, minimum 1) |
 | `min_track_seconds` | Ignore tracks shorter than this many seconds (default 10, 0 = never skip) |
 | `lead_in_seconds` | Start position inside the Spotify track (default 2, 0 = from the start) |
-| `volume_percent` | Spotify volume while mirroring (default 0 = silent) |
+| `volume_percent` | Spotify volume while mirroring (default 0 = silent); your own volume is restored afterwards |
+| `bridge_token` | secret shared with the Spotify extension; written by setup, leave it alone |
 
 No Spotify client ID, secret, redirect URI, device name, or token is needed.
 
@@ -119,8 +122,8 @@ No Spotify client ID, secret, redirect URI, device name, or token is needed.
 systemctl --user restart ghost-tray.service
 ```
 
-The service is enabled at login, so from then on it starts by itself. It
-restarts automatically if needed.
+It starts by itself with your desktop (through
+`~/.config/autostart/ghost-tray.desktop`) and restarts if it crashes.
 
 Check it is running:
 
@@ -182,6 +185,7 @@ systemctl --user restart ghost-tray.service
 # stop and disable at login
 systemctl --user stop ghost-tray.service
 systemctl --user disable ghost-tray.service
+rm -f ~/.config/autostart/ghost-tray.desktop
 ```
 
 ---
@@ -200,7 +204,10 @@ systemctl --user disable ghost-tray.service
   `Spicetify.Player.playUri(...)`. No Spotify Web API playback call is made, so
   free accounts are not blocked by the Web API 403.
 - If nothing is playing on ListenBrainz, ghost-tray tells the bridge to pause
-  and goes idle.
+  and goes idle, then restores your own Spotify volume.
+- On every check it also asks Spotify what is really playing. When the mirrored
+  song ends it pauses, so Autoplay can't run on; if you put on something else
+  yourself, it leaves Spotify alone.
 - Tracks with no good match or shorter than `min_track_seconds` are skipped
   until something else starts playing.
 
@@ -211,7 +218,9 @@ is ready (or 20 s pass), so the bridge is idle between commands and replies
 are near-instant. The app queues commands (`state`, `search`,
 `play`, `pause`, `volume`); the extension executes them inside
 Spotify and posts the results back to `/reply`. `/health` shows whether the
-extension is connected. Search uses Spotify's internal `searchTracks` GraphQL
+extension is connected. Web pages are refused: only Spotify's own page may
+call the bridge from a browser, and `/poll` and `/reply` need a secret that setup
+writes into the config and the extension. Search uses Spotify's internal `searchTracks` GraphQL
 query, so it avoids the Web API rate limit.
 
 ---
@@ -220,15 +229,8 @@ query, so it avoids the Web API rate limit.
 
 - **Update:** copy the new files into this folder and run `./setup.sh` again.
   Answer `r` to replace app files; answer `k` to keep your config.
-- **After a Spotify update:** Spicetify patches can be overwritten. Run:
-
-  ```bash
-  spicetify backup apply
-  # if spicetify is not on PATH:
-  ~/.spicetify/spicetify backup apply
-  ```
-
-  Then restart Spotify. This is the only routine maintenance step.
+- **After a Spotify update:** Spicetify patches can be overwritten. Run
+  `./setup.sh` again and restart Spotify. This is the only routine maintenance step.
 - **Reconfigure:** edit `~/.config/ghost-tray/config.json` and run
   `systemctl --user restart ghost-tray.service`, or open the tray menu's
   **Open window**, open Settings with the gear, change them, and click **Save**
@@ -237,6 +239,7 @@ query, so it avoids the Web API rate limit.
 
 ```bash
 systemctl --user disable --now ghost-tray.service
+rm -f ~/.config/autostart/ghost-tray.desktop
 rm -f ~/.config/systemd/user/ghost-tray.service
 systemctl --user daemon-reload
 rm -rf ~/.local/share/ghost-tray ~/.config/ghost-tray
@@ -252,10 +255,11 @@ spicetify config extensions ghost-bridge.js- && spicetify apply
 
 | Problem | What to do |
 |---|---|
-| Log says `ghost-bridge unreachable` or `extension is not connected` | Make sure the ghost-tray service is running, Spotify is running, and `ghost-bridge.js` is in `~/.config/spicetify/Extensions/`. Then run `spicetify backup apply` and fully quit/reopen Spotify. Check with `curl -s http://127.0.0.1:9100/health`. |
+| Log says `ghost-bridge unreachable` or `extension is not connected` | Make sure the ghost-tray service is running, Spotify is running, and `ghost-bridge.js` is in `~/.config/spicetify/Extensions/`. Then run `./setup.sh` again and fully quit/reopen Spotify. Check with `curl -s http://127.0.0.1:9100/health`. |
 | `extension_connected` is `false` or `curl` to `:9100/health` fails | If curl fails entirely, restart the service (`systemctl --user restart ghost-tray.service`). If it prints `extension_connected: false`, the extension is not loaded: run `spicetify config extensions ghost-bridge.js` (if not already listed in `~/.config/spicetify/config-xpui.ini`), then `spicetify apply`; fully quit and reopen Spotify. |
-| After a Spotify update, `skip: no spotify match` appears for everything | Spotify changed its internal search query hash. Re-run `./setup.sh` (or choose replace app files) to refresh the extension, then run `spicetify apply` and restart Spotify. |
-| Window opens with "set your ListenBrainz username in Settings" | Type your ListenBrainz username in **Settings** and click **Save settings**, or edit `~/.config/ghost-tray/config.json`. |
+| "Spotify search failed" after a Spotify update | Spotify changed its internal search query. Re-run `./setup.sh` and restart Spotify. |
+| "Spotify has an outdated ghost-bridge" | The extension doesn't have the current secret. Re-run `./setup.sh` and restart Spotify. |
+| Window opens with "set your ListenBrainz username in Settings" | Type your ListenBrainz username in **Settings** and click **Save**, or edit `~/.config/ghost-tray/config.json`. |
 | ListenBrainz user not found | Check the spelling of `listenbrainz_user`. |
 | Nothing plays when your app is playing | Make sure your app sends "playing now" updates to ListenBrainz and your ListenBrainz profile shows the track as playing now. Also check the log for `skip: no spotify match`. |
 | `skip: no spotify match` | Spotify search did not find a close enough track; try playing a more popular release or check the log. |

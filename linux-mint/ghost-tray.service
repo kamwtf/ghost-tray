@@ -1,7 +1,9 @@
 [Unit]
 Description=ghost-tray — ListenBrainz to Spotify mirror
-Wants=network-online.target
-After=network-online.target
+After=graphical-session.target
+# Give up after a few quick failures (e.g. no display) instead of looping.
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -9,7 +11,11 @@ WorkingDirectory=%h/.local/share/ghost-tray
 ExecStart=%h/.local/share/ghost-tray/venv/bin/python -m ghost_tray
 Restart=on-failure
 RestartSec=5
+# 2 = the config file is broken; restarting won't fix that.
+RestartPreventExitStatus=2
 Environment=PYTHONUNBUFFERED=1
 
 [Install]
-WantedBy=default.target
+# Needs a desktop. setup.sh also adds an autostart entry, because not every
+# desktop starts this target.
+WantedBy=graphical-session.target
