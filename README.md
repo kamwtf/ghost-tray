@@ -16,7 +16,7 @@
     <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white">
     <img alt="Spotify Free and Premium" src="https://img.shields.io/badge/Spotify-Free%20%26%20Premium-1db954?style=flat-square&logo=spotify&logoColor=white">
   </p>
-  <img src="assets/screenshot.png" alt="ghost-tray black-and-white window: mirroring with album cover, paused, and the settings panel" width="720">
+  <img src="assets/screenshot.png" alt="ghost-tray window: a mirrored song with its cover, the connection steps when Spotify is closed, and the history" width="720">
 </div>
 
 ---
@@ -74,7 +74,7 @@ After it finishes:
 - **Real playback, real history.** Spotify's own client streams the track, so play counts, presence and Wrapped reflect real listening.
 - **ListenBrainz only.** No Last.fm and no extra scrobbler credentials. A user token is optional.
 - **Localhost bridge.** The Python app listens on `127.0.0.1:9100`; the Spicetify extension polls it and drives `Spicetify.Player` inside Spotify.
-- **Matte black-and-white glass window** (frosted, Glass Mint style). The mirrored track with its album cover (from Deezer's public search, no account or key; falls back to Spotify's own cover), your five most recent ListenBrainz tracks, and matte glass Pause, Settings and Quit buttons. Settings apply immediately, no restart. It idles at well under 1% CPU.
+- **Cover-first window.** Big album art (from Deezer's public search, no account or key; falls back to Spotify's own cover) with live progress, a history of what was mirrored or skipped and why, a mini bar, and **Wrong song?** to correct a match for good. When something breaks, it shows exactly which step failed.
 - **Tray controls.** A glass ghost: bright = mirroring, dim = idle, pause badge = paused, ! badge = error. Menu: **Open window**, **Pause/Resume**, **Quit**. Quit pauses Spotify before exiting.
 - **Plays nice with re-runs.** Existing Spotify, Spicetify, adblock, app files or config are detected before setup touches them.
 - **Safe by default.** Mirrors silently at 0% volume, starts 2 s in, and skips clips shorter than 10 s; all adjustable.

@@ -183,6 +183,38 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(self.shown()[0], "error")
         self.assertIn("setup.sh", self.shown()[2])
 
+    def test_wrong_song_can_be_corrected_and_is_remembered(self):
+        right = track("spotify:track:9", "Nights (Extended)", "Someone Else")
+        self.start([track(), right])
+        self.engine.choose_match("Nights", "Frank Ocean", right)
+        self.engine._tick()
+        self.assertEqual((self.spotify.uri, self.spotify.volume), ("spotify:track:9", 0))
+        self.engine._tick()  # its different name must not look like the user's music
+        self.assertEqual(self.shown()[0], "mirroring")
+        again = app.Engine(self.engine.cfg, self.engine.config_file, self.engine.log)
+        self.assertEqual(again.match_choice("Nights", "Frank Ocean")[1]["uri"], "spotify:track:9")
+        self.engine.choose_match("Nights", "Frank Ocean", None)
+        self.engine._tick()
+        self.assertFalse(self.spotify.playing)
+        self.assertEqual(self.shown()[0], "skipped")
+        self.engine.choose_match("Nights", "Frank Ocean", None, automatic=True)
+        self.engine._tick()
+        self.assertEqual(self.spotify.uri, "spotify:track:1")
+
+    def test_history_and_progress(self):
+        self.start()
+        self.spotify.position = 60_000
+        self.engine._tick()
+        snap = self.engine.snapshot()
+        self.assertEqual(snap.duration_ms, 300_000)
+        self.assertAlmostEqual(snap.position_ms, 60_000, delta=1500)
+        self.lb.playing = song("Unknown Song")
+        self.engine._tick()
+        snap = self.engine.snapshot()
+        self.assertEqual([(h.name, h.outcome) for h in snap.history],
+                         [("Unknown Song", "No match"), ("Nights", "Mirrored")])
+        self.assertEqual(snap.duration_ms, 0)
+
     def test_quit_pauses_and_restores(self):
         self.start()
         self.engine.request_stop()

@@ -9,7 +9,6 @@ itself through the extension's local HTTP door on 127.0.0.1:9100.
 """
 from __future__ import annotations
 
-import base64
 import errno
 import hmac
 import json
@@ -58,7 +57,7 @@ END_SLACK_MS = 3000  # a track this close to its end counts as finished
 # over HTTPS from these image CDNs.
 DEEZER_SEARCH = "https://api.deezer.com/search"
 COVER_HOSTS = ("dzcdn.net", "scdn.co", "spotifycdn.com")
-COVER_SIZE = 84
+COVER_SIZE = 352
 
 
 class ConfigError(RuntimeError):
@@ -146,6 +145,15 @@ def missing_user_hint(raw_path: Path) -> str:
 
 
 @dataclass
+class HistoryEntry:
+    name: str
+    artist: str
+    outcome: str  # "Mirrored", or why it was not
+    ok: bool
+    at: float  # Unix time
+
+
+@dataclass
 class Snapshot:
     state: str = "idle"
     paused: bool = False
@@ -158,6 +166,9 @@ class Snapshot:
     cover_seq: int = 0
     listenbrainz_ok: bool | None = None  # None: not known yet
     spotify_ok: bool = False
+    position_ms: int = 0  # only while mirroring; 0/0 otherwise
+    duration_ms: int = 0
+    history: list["HistoryEntry"] = field(default_factory=list)  # newest first
 
 
 class ListenBrainzError(RuntimeError):
@@ -690,12 +701,19 @@ class BridgeClient:
     def state(self) -> dict[str, Any]:
         return self._command("state", timeout=6.0)
 
+    def search(self, name: str, artist: str) -> list[dict[str, Any]]:
+        """Everything Spotify suggests for a track, unfiltered."""
+        data = self._command("search", {"q": f"{name} {artist}".strip()}, timeout=10.0)
+        items = data.get("items")
+        return [
+            i for i in (items if isinstance(items, list) else [])
+            if isinstance(i, dict) and str(i.get("uri") or "").startswith("spotify:")
+        ]
+
     def search_track(
         self, name: str, artist: str, duration_ms: int = 0
     ) -> dict[str, Any] | None:
-        query = f"{name} {artist}".strip()
-        data = self._command("search", {"q": query}, timeout=10.0)
-        items = data.get("items") or []
+        items = self.search(name, artist)
         best: tuple[float, dict[str, Any]] | None = None
         for item in items:
             if not isinstance(item, dict):
@@ -799,7 +817,7 @@ class CoverLoader:
                     if not isinstance(item, dict):
                         continue
                     album = item.get("album") or {}
-                    cover = str(album.get("cover_medium") or album.get("cover_big") or "")
+                    cover = str(album.get("cover_big") or album.get("cover_medium") or "")
                     if not cover:
                         continue
                     score = match_score(
@@ -843,7 +861,7 @@ class CoverLoader:
                 data = resp.raw.read(2_000_001, decode_content=True)
             if len(data) > 2_000_000:
                 return None
-            png = glass.png_bytes(glass.cover(data, COVER_SIZE, glass.CARD))
+            png = glass.png_bytes(glass.cover(data, COVER_SIZE, glass.BG))
         except Exception as exc:
             self.log.info("cover art unavailable: %s", exc)
             return None
@@ -865,6 +883,8 @@ class Playback:
     began: float  # monotonic time at which the track was at position 0
     began_wall: float  # the same moment as Unix time
     sent: float  # monotonic time of the play command
+    found_name: str = ""  # what Spotify calls it, when that differs
+    found_artist: str = ""
     seen: bool = False  # Spotify confirmed it is playing this track
     progress_ms: float = 0.0
     progress_at: float = 0.0
@@ -937,6 +957,11 @@ class Engine:
         self._pause_failed = False
         self._hold: Hold | None = None
         self._clock: Playback | None = None  # remembers timing across pauses
+        # Songs the user matched by hand: key -> track, or None for "never".
+        self._matches_file = config_file.with_name("matches.json")
+        self._matches: dict[str, dict[str, Any] | None] = self._read_matches()
+        self._rematch: str | None = None  # key whose choice just changed
+        self._history: deque[HistoryEntry] = deque(maxlen=30)
         self._applied_volume: int | None = None
         self._restore_file = config_file.with_name("restore-volume")
         self._saved_volume: int | None = self._read_saved_volume()
@@ -1014,7 +1039,14 @@ class Engine:
 
     def snapshot(self) -> Snapshot:
         spotify_ok = self.bridge.extension_connected()
+        position = duration = 0
+        play = self._play
         with self.lock:
+            if play is not None and self._state == "mirroring" and play.duration_ms > 0:
+                duration = play.duration_ms
+                now = time.monotonic()
+                guess = play.expected_ms(now) if play.seen else (now - play.began) * 1000
+                position = int(max(0, min(duration, guess)))
             return Snapshot(
                 state=self._state,
                 paused=self._paused,
@@ -1027,7 +1059,65 @@ class Engine:
                 cover_seq=self._cover_seq,
                 listenbrainz_ok=self._lb_ok,
                 spotify_ok=spotify_ok,
+                position_ms=position,
+                duration_ms=duration,
+                history=list(self._history),
             )
+
+    def _record(self, track: tuple[str, str], outcome: str, ok: bool, again: bool = False) -> None:
+        """Note what happened to a track; one entry per time it was played."""
+        with self.lock:
+            top = self._history[0] if self._history else None
+            if top is not None and (top.name, top.artist) == track and not again:
+                top.outcome, top.ok = outcome, ok
+            else:
+                self._history.appendleft(HistoryEntry(*track, outcome, ok, time.time()))
+
+    # ------------------------------------------------------------- manual matches
+    def _read_matches(self) -> dict[str, dict[str, Any] | None]:
+        try:
+            raw = json.loads(self._matches_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            k: v for k, v in raw.items()
+            if v is None or (isinstance(v, dict) and str(v.get("uri") or "").startswith("spotify:"))
+        }
+
+    def match_choice(self, name: str, artist: str) -> tuple[bool, dict[str, Any] | None]:
+        """(was this song matched by hand?, the chosen track or None)"""
+        key = ListenBrainzClient.track_key({"name": name, "artist": artist})
+        with self.lock:
+            return key in self._matches, self._matches.get(key)
+
+    def choose_match(
+        self, name: str, artist: str, choice: dict[str, Any] | None, automatic: bool = False
+    ) -> None:
+        """Remember which Spotify track a song is (None: never mirror it), or
+        go back to automatic matching. Applies at once if it is playing."""
+        key = ListenBrainzClient.track_key({"name": name, "artist": artist})
+        with self.lock:
+            matches = dict(self._matches)
+            if automatic:
+                matches.pop(key, None)
+            elif choice is None:
+                matches[key] = None
+            else:
+                matches[key] = {
+                    "uri": str(choice["uri"]),
+                    "name": str(choice.get("name") or name),
+                    "artist": str(choice.get("artist") or artist),
+                    "duration_ms": int(choice.get("duration_ms") or 0),
+                    "image": str(choice.get("image") or ""),
+                }
+            tmp = self._matches_file.with_name(self._matches_file.name + ".tmp")
+            tmp.write_text(json.dumps(matches, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            tmp.replace(self._matches_file)
+            self._matches = matches
+            self._rematch = key
+        self._wake.set()
 
     # ------------------------------------------------------------- covers
     def _show_cover(self, png: bytes | None) -> None:
@@ -1099,10 +1189,13 @@ class Engine:
             return "ad"
         if play is None:
             return "user"
-        if uri == play.uri or (
+        if uri == play.uri or any(
             state.get("name")
-            and norm_text(str(state["name"])) == norm_text(play.name)
-            and artist_score(play.artist, str(state.get("artist") or "")) >= 0.9
+            and norm_text(str(state["name"])) == norm_text(name)
+            and artist_score(artist, str(state.get("artist") or "")) >= 0.9
+            for name, artist in (
+                (play.name, play.artist), (play.found_name, play.found_artist))
+            if name
         ):
             return "ours"  # same song; Spotify may swap in a regional copy
         if play.ended(time.monotonic()):
@@ -1154,9 +1247,12 @@ class Engine:
             self._set_state("idle", track=("", ""))
 
     def _hold_track(
-        self, key: str, reason: str, track: tuple[str, str], state: str, note: str
+        self, key: str, reason: str, track: tuple[str, str], state: str, note: str,
+        outcome: str = "",
     ) -> None:
         """Stop mirroring this track until something else plays."""
+        if outcome:
+            self._record(track, outcome, False)
         self._hold = Hold(key, reason, track, state, note)
         self._release()
         self._set_state(state, track=track, note=note)
@@ -1341,12 +1437,14 @@ class Engine:
         if whose == "ours":
             self.log.info("our track was paused inside Spotify")
             self._hold_track(
-                play.key, "user", track, "idle", "Paused in Spotify. Waiting for the next track."
+                play.key, "user", track, "idle", "Paused in Spotify. Waiting for the next track.",
+                "Paused in Spotify",
             )
         else:
             self.log.info("Spotify is being used for something else; stepping aside")
             self._hold_track(
-                play.key, "user", track, "idle", "You're using Spotify. Waiting for the next track."
+                play.key, "user", track, "idle", "You're using Spotify. Waiting for the next track.",
+                "You used Spotify",
             )
 
     def _sync_volume(self, state: dict[str, Any]) -> None:
@@ -1428,6 +1526,12 @@ class Engine:
             return
         key = ListenBrainzClient.track_key(info)
         play = self._play
+        with self.lock:
+            rematch, self._rematch = self._rematch == key, None
+        if rematch:
+            self._hold = None
+            self._start(key, (info["name"], info["artist"]), info, None)
+            return
         if play is not None and play.key == key and self._client_active:
             self._supervise(play)
             return
@@ -1453,7 +1557,8 @@ class Engine:
             ):
                 self._supervise(play)
                 return
-            self._hold_track(key, "busy", track, "idle", "Already playing on Spotify")
+            self._hold_track(key, "busy", track, "idle", "Already playing on Spotify",
+                             "Already on Spotify")
             return
         self._start(key, track, info, repeat_began)
 
@@ -1474,27 +1579,36 @@ class Engine:
                 self._restore_volume(state)
                 note = "Spotify is already playing something else"
                 self._hold = Hold(key, "busy", track, "idle", note)
+                self._record(track, "Spotify was in use", False)
                 self._set_state("idle", track=track, note=note)
                 self._show_cover(None)
                 return
-            resolved = self.bridge.search_track(
-                track[0], track[1], int(info.get("duration_ms") or 0)
-            )
+            chosen, resolved = self.match_choice(*track)
+            if not chosen:
+                resolved = self.bridge.search_track(
+                    track[0], track[1], int(info.get("duration_ms") or 0)
+                )
         except Exception as exc:
             self._show_cover(None)
             self._bridge_failed(exc, track)
             return
         if resolved is None:
             self._show_cover(None)
-            self._hold_track(key, "skipped", track, "skipped", "No match on Spotify")
+            if chosen:
+                self._hold_track(
+                    key, "skipped", track, "skipped",
+                    "You chose not to mirror this song", "Your choice")
+                return
+            self._hold_track(
+                key, "skipped", track, "skipped", "No match on Spotify", "No match")
             self.log.info("skip: no spotify match for %s", label)
             return
         duration_ms = int(resolved.get("duration_ms") or 0)
-        if 0 < duration_ms < self.min_track_ms:
+        if not chosen and 0 < duration_ms < self.min_track_ms:
             self._show_cover(None)
             self._hold_track(
                 key, "skipped", track, "skipped",
-                f"Shorter than {self.min_track_ms / 1000:g} s, so it is skipped",
+                f"Shorter than {self.min_track_ms / 1000:g} s, so it is skipped", "Too short",
             )
             self.log.info("skip: %s is only %ds long", label, duration_ms // 1000)
             return
@@ -1515,6 +1629,8 @@ class Engine:
             key=key, name=track[0], artist=track[1], uri=resolved["uri"],
             duration_ms=duration_ms, began=now - position_ms / 1000,
             began_wall=time.time() - position_ms / 1000, sent=now,
+            found_name=str(resolved.get("name") or ""),
+            found_artist=str(resolved.get("artist") or ""),
         )
         self._play = play
         if self._clock is None or self._clock.key != key or repeat_began is not None:
@@ -1527,6 +1643,7 @@ class Engine:
             self._bridge_failed(exc, track)
             return
         self.log.info("playing %s (match %.2f)", label, float(resolved.get("score") or 0.0))
+        self._record(track, "Mirrored", True, again=repeat_began is not None)
         self._set_state("mirroring", track=track)
         self._request_cover(
             track, [str(resolved.get("image") or ""), str(played.get("image") or "")]
@@ -1570,6 +1687,10 @@ class Engine:
             self._wake.wait(self.poll_interval)
             self._wake.clear()
         self._shutdown()
+
+    def wake(self) -> None:
+        """Check again now instead of at the next poll."""
+        self._wake.set()
 
     def request_stop(self) -> None:
         self.stop_event.set()
@@ -1710,627 +1831,6 @@ def tray_host_available() -> bool:
         return False
 
 
-def pick_font(root: tk.Misc) -> str:
-    from tkinter import font as tkfont
-
-    families = set(tkfont.families(root))
-    for name in ("Inter", "Ubuntu", "Noto Sans", "Cantarell", "DejaVu Sans"):
-        if name in families:
-            return name
-    return "Helvetica"
-
-
-def ago(ts: int, now: float) -> str:
-    if ts <= 0:
-        return ""
-    secs = max(0, int(now - ts))
-    if secs < 60:
-        return "now"
-    if secs < 3600:
-        return f"{secs // 60} min"
-    if secs < 86400:
-        return f"{secs // 3600} h"
-    return f"{secs // 86400} d"
-
-
-def ellipsize(text: str, measure: Callable[[str], int], width: int) -> str:
-    """Shorten text to fit `width` pixels, ending in an ellipsis if cut."""
-    if measure(text) <= width:
-        return text
-    low, high = 0, len(text)
-    while low < high:
-        mid = (low + high + 1) // 2
-        if measure(text[:mid].rstrip() + "…") <= width:
-            low = mid
-        else:
-            high = mid - 1
-    return text[:low].rstrip() + "…"
-
-
-def wrap_ellipsize(text: str, measure: Callable[[str], int], width: int, lines: int) -> str:
-    """Wrap text at words into at most `lines` lines; the last one is cut."""
-    words = text.split()
-    out: list[str] = []
-    while words and len(out) < lines - 1:
-        line = words.pop(0)
-        while words and measure(f"{line} {words[0]}") <= width:
-            line += " " + words.pop(0)
-        out.append(ellipsize(line, measure, width))
-    if words:
-        out.append(ellipsize(" ".join(words), measure, width))
-    return "\n".join(out)
-
-
-class Tooltip:
-    """Small label shown after hovering over (or focusing) a widget."""
-
-    DELAY_MS = 500
-
-    def __init__(self, widget: tk.Widget, text: str = "", font: Any = None) -> None:
-        self.widget = widget
-        self.text = text
-        self.font = font
-        self._job: str | None = None
-        self._tip: tk.Toplevel | None = None
-        for event in ("<Enter>", "<FocusIn>"):
-            widget.bind(event, self._schedule, add="+")
-        for event in ("<Leave>", "<FocusOut>", "<ButtonPress>", "<Unmap>", "<Destroy>"):
-            widget.bind(event, self._hide, add="+")
-
-    def _schedule(self, _event: Any = None) -> None:
-        self._hide()
-        if self.text:
-            self._job = self.widget.after(self.DELAY_MS, self._show)
-
-    def _show(self) -> None:
-        self._job = None
-        tip = self._tip = tk.Toplevel(self.widget)
-        tip.wm_overrideredirect(True)
-        tk.Label(
-            tip, text=self.text, bg="#242424", fg="#f2f2f2", font=self.font,
-            padx=8, pady=4, justify="left", wraplength=360,
-        ).pack()
-        tip.update_idletasks()
-        x = min(self.widget.winfo_rootx(), tip.winfo_screenwidth() - tip.winfo_reqwidth() - 4)
-        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
-        if y + tip.winfo_reqheight() > tip.winfo_screenheight():
-            y = self.widget.winfo_rooty() - tip.winfo_reqheight() - 6
-        tip.wm_geometry(f"+{max(0, x)}+{max(0, y)}")
-
-    def _hide(self, _event: Any = None) -> None:
-        if self._job is not None:
-            self.widget.after_cancel(self._job)
-            self._job = None
-        if self._tip is not None:
-            self._tip.destroy()
-            self._tip = None
-
-
-class GlassButton(tk.Label):
-    """Button using pre-rendered glass tiles (normal + hover). Reachable with
-    Tab and pressed with Space or Enter, like any other button."""
-
-    def __init__(
-        self,
-        parent: tk.Misc,
-        images: tuple[tk.PhotoImage, tk.PhotoImage],
-        command: Callable[[], None],
-        bg: str,
-        tip: str = "",
-        tip_font: Any = None,
-        **kw: Any,
-    ) -> None:
-        super().__init__(
-            parent, image=images[0], bg=bg, bd=0, cursor="hand2", takefocus=1,
-            highlightthickness=2, highlightbackground=bg, highlightcolor="#f2f2f2", **kw,
-        )
-        self.images = images
-        self.command = command
-        self._hover = False
-        self.bind("<Enter>", lambda e: self._set_hover(True))
-        self.bind("<Leave>", lambda e: self._set_hover(False))
-        self.bind("<ButtonRelease-1>", self._click)
-        for key in ("<Return>", "<KP_Enter>", "<space>"):
-            self.bind(key, self._press)
-        self.tooltip = Tooltip(self, tip, tip_font)
-
-    def set_images(self, images: tuple[tk.PhotoImage, tk.PhotoImage]) -> None:
-        if images is not self.images:
-            self.images = images
-            self.configure(image=images[1 if self._hover else 0])
-
-    def _set_hover(self, on: bool) -> None:
-        self._hover = on
-        self.configure(image=self.images[1 if on else 0])
-
-    def _click(self, event: Any) -> None:
-        if 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height():
-            self.command()
-
-    def _press(self, _event: Any) -> str:
-        self.command()
-        return "break"
-
-
-class StatusWindow:
-    BG = glass.BG
-    CARD = glass.CARD
-    BORDER = "#242424"
-    TEXT = "#f2f2f2"
-    MUTED = "#8a8a8a"
-    FAINT = "#7e7e7e"  # still 4.5:1 on CARD
-    ENTRY_BG = "#000000"
-    WIDTH = 400
-    TEXT_W = 250  # beside the cover
-    ROW_W = 366  # inside a card
-    STATE_TEXT = {
-        "mirroring": "MIRRORING",
-        "idle": "IDLE",
-        "paused": "PAUSED",
-        "error": "ERROR",
-        "skipped": "SKIPPED",
-    }
-
-    def __init__(
-        self,
-        root: tk.Tk,
-        engine: Engine,
-        log: logging.Logger,
-        holder: dict[str, Any],
-    ) -> None:
-        self.root = root
-        self.engine = engine
-        self.log = log
-        self.holder = holder
-        self.on_quit: Callable[[], None] | None = None
-        self.font = pick_font(root)
-        self._shown: dict[str, Any] = {}
-        self._fonts: dict[tuple[str, int, str], Any] = {}
-        self._panel_job: str | None = None
-        self._checking = False
-        self._check_result: tuple[Any, ...] | None = None
-        self._cover_seq = -1
-        self._settings_open = False
-        self._make_images()
-        self._build()
-
-    # ---------------------------------------------------------------- assets
-    def _photo(self, img: Any) -> tk.PhotoImage:
-        return tk.PhotoImage(master=self.root, data=glass.png_b64(img), format="png")
-
-    def _pair(self, glyph: Any, bg: str, size: int = 40) -> tuple[tk.PhotoImage, tk.PhotoImage]:
-        return (
-            self._photo(glass.glass(size, size, size * 3 // 10, glyph, bg=bg)),
-            self._photo(glass.glass(size, size, size * 3 // 10, glyph, bg=bg, hover=True)),
-        )
-
-    def _make_images(self) -> None:
-        self.img_logo = self._photo(glass.glass(34, 34, 10, glass.ghost))
-        self.img_pause = self._pair(glass.pause, self.BG)
-        self.img_play = self._pair(glass.play, self.BG)
-        self.img_gear = self._pair(glass.gear, self.BG)
-        self.img_power = self._pair(glass.power, self.BG)
-        self.img_save = (
-            self._photo(glass.glass(150, 36, 18, bg=self.CARD)),
-            self._photo(glass.glass(150, 36, 18, bg=self.CARD, hover=True)),
-        )
-        self.img_no_cover = self._photo(glass.cover(None, COVER_SIZE, self.CARD))
-        self.img_cover: tk.PhotoImage | None = None
-
-    # ---------------------------------------------------------------- helpers
-    def _f(self, size: int, weight: str = "normal") -> tuple[str, int, str]:
-        return (self.font, size, weight)
-
-    def _label(self, parent: tk.Misc, size: int = 10, color: str | None = None,
-               weight: str = "normal", bg: str | None = None, **kw: Any) -> tk.Label:
-        return tk.Label(parent, bg=bg or self.CARD, fg=color or self.TEXT,
-                        font=self._f(size, weight), **kw)
-
-    def _card(self) -> tk.Frame:
-        return tk.Frame(self.root_frame, bg=self.CARD, highlightthickness=1,
-                        highlightbackground=self.BORDER, padx=16, pady=14)
-
-    def _measure(self, size: int, weight: str = "normal") -> Callable[[str], int]:
-        from tkinter import font as tkfont
-
-        spec = self._f(size, weight)
-        if spec not in self._fonts:
-            self._fonts[spec] = tkfont.Font(root=self.root, font=spec)
-        return self._fonts[spec].measure
-
-    # ---------------------------------------------------------------- layout
-    def _build(self) -> None:
-        root = self.root
-        root.title("ghost-tray")
-        root.configure(bg=self.BG)
-        root.resizable(False, False)
-        try:
-            self._icon_photo = self._photo(glass.tray_icon("mirroring"))
-            root.iconphoto(True, self._icon_photo)
-        except tk.TclError:
-            pass
-        frame = self.root_frame = tk.Frame(root, bg=self.BG, padx=18, pady=16)
-        frame.pack(fill="both", expand=True)
-        # Fixed width so the window doesn't jump around as text changes.
-        tk.Frame(frame, bg=self.BG, width=self.WIDTH, height=0).pack()
-
-        # header: logo, name, state chip
-        header = tk.Frame(frame, bg=self.BG)
-        header.pack(fill="x")
-        tk.Label(header, image=self.img_logo, bg=self.BG).pack(side="left")
-        self._label(header, 15, weight="bold", bg=self.BG, text="ghost-tray").pack(
-            side="left", padx=(10, 0))
-        self.chip = tk.Canvas(header, width=130, height=26, bg=self.BG, highlightthickness=0)
-        self.chip.pack(side="right")
-
-        # now playing
-        now = self._card()
-        now.pack(fill="x", pady=(16, 0))
-        self.cover_label = tk.Label(now, image=self.img_no_cover, bg=self.CARD, bd=0)
-        self.cover_label.pack(side="left")
-        text = tk.Frame(now, bg=self.CARD, padx=14)
-        text.pack(side="left", fill="x", expand=True)
-        self.title_label = self._label(text, 15, weight="bold", anchor="w",
-                                       justify="left")
-        self.title_label.pack(anchor="w", fill="x")
-        self.artist_label = self._label(text, 11, self.MUTED, anchor="w",
-                                        justify="left")
-        self.artist_label.pack(anchor="w", fill="x")
-        self.meta_label = self._label(text, 9, self.FAINT, anchor="w",
-                                      justify="left")
-        self.meta_label.pack(anchor="w", fill="x", pady=(6, 0))
-        self.now_tip = Tooltip(self.title_label, font=self._f(9))
-
-        # recent listens
-        self.recent_card = self._card()
-        self._label(self.recent_card, 8, self.MUTED, "bold",
-                    text="RECENT ON LISTENBRAINZ").pack(anchor="w", pady=(0, 6))
-        self.recent_rows: list[tuple[tk.Label, tk.Label, tk.Label, Tooltip]] = []
-        for _ in range(5):
-            row = tk.Frame(self.recent_card, bg=self.CARD)
-            row.pack(fill="x", pady=2)
-            when = self._label(row, 9, self.FAINT)
-            when.pack(side="right")
-            name = self._label(row, 10, weight="bold")
-            name.pack(side="left")
-            artist = self._label(row, 10, self.MUTED)
-            artist.pack(side="left", padx=(8, 0))
-            self.recent_rows.append((name, artist, when, Tooltip(name, font=self._f(9))))
-        self.recent_empty = self._label(self.recent_card, 10, self.FAINT,
-                                        text="Nothing yet")
-
-        # settings (shown in place of the recent list)
-        self.settings_card = self._card()
-        self._build_settings(self.settings_card)
-
-        # controls
-        bar = tk.Frame(frame, bg=self.BG)
-        bar.pack(fill="x", side="bottom", pady=(16, 0))
-        tip = self._f(9)
-        self.toggle_button = GlassButton(
-            bar, self.img_pause, self._toggle, self.BG, "Pause mirroring", tip)
-        self.toggle_button.pack(side="left")
-        GlassButton(bar, self.img_gear, self._toggle_settings, self.BG, "Settings", tip).pack(
-            side="left", padx=(8, 0))
-        GlassButton(bar, self.img_power, self._quit, self.BG,
-                    "Quit (pauses Spotify first)", tip).pack(side="right")
-        links = tk.Frame(bar, bg=self.BG)
-        links.pack(side="right", padx=(0, 12))
-        self.links: dict[str, tuple[tk.Label, Tooltip]] = {}
-        for name in ("ListenBrainz", "Spotify"):
-            label = self._label(links, 9, self.MUTED, bg=self.BG)
-            label.pack(side="left", padx=(10, 0))
-            self.links[name] = (label, Tooltip(label, font=tip))
-
-        self._show_panel(settings=not self.engine.cfg.get("listenbrainz_user"))
-        root.protocol("WM_DELETE_WINDOW", self._on_close)
-        root.bind("<Escape>", lambda e: self._settings_open and self._show_panel(False))
-
-    def _build_settings(self, card: tk.Frame) -> None:
-        self.vars: dict[str, tk.StringVar] = {}
-        fields = (
-            ("listenbrainz_user", "ListenBrainz username", "Required", None),
-            ("listenbrainz_token", "ListenBrainz token", "Optional", "•"),
-            ("poll_interval", "Poll every", "Seconds, minimum 1", None),
-            ("volume_percent", "Volume while mirroring", "Percent, 0 is silent", None),
-            ("min_track_seconds", "Skip tracks shorter than", "Seconds, 0 never skips", None),
-            ("lead_in_seconds", "Start position", "Seconds into the track", None),
-        )
-        card.grid_columnconfigure(0, weight=1)
-        for i, (key, title, hint, show) in enumerate(fields):
-            var = self.vars[key] = tk.StringVar()
-            self._label(card, 10, weight="bold", text=title, anchor="w").grid(
-                row=i * 2, column=0, sticky="w", pady=(10 if i else 0, 0))
-            self._label(card, 8, self.FAINT, text=hint, anchor="w").grid(
-                row=i * 2 + 1, column=0, sticky="w")
-            entry = tk.Entry(
-                card, textvariable=var, show=show or "", width=16,
-                bg=self.ENTRY_BG, fg=self.TEXT, insertbackground=self.TEXT,
-                relief="flat", highlightthickness=1, highlightbackground=self.BORDER,
-                highlightcolor="#f2f2f2", font=self._f(10),
-            )
-            for enter in ("<Return>", "<KP_Enter>"):
-                entry.bind(enter, lambda e: self._save_settings())
-            entry.grid(row=i * 2, column=1, rowspan=2, sticky="e", ipady=5,
-                   pady=(10 if i else 0, 0))
-        bottom = tk.Frame(card, bg=self.CARD)
-        bottom.grid(row=len(fields) * 2, column=0, columnspan=2, sticky="ew", pady=(16, 0))
-        self.save_button = GlassButton(
-            bottom, self.img_save, self._save_settings, self.CARD,
-            text="Save", compound="center", fg=self.TEXT, font=self._f(10, "bold"))
-        self.save_button.pack(side="right")
-        self.settings_message = self._label(
-            bottom, 9, self.MUTED, text="", anchor="w", justify="left", wraplength=200)
-        self.settings_message.pack(side="left")
-        self._load_settings()
-
-    def _load_settings(self) -> None:
-        """Fill the fields from the saved settings (drops unsaved edits)."""
-        for key, var in self.vars.items():
-            value = self.engine.cfg.get(key, "")
-            if isinstance(value, float) and value.is_integer():
-                value = int(value)
-            var.set(str(value))
-
-    def _message(self, text: str, error: bool = False) -> None:
-        self.settings_message.configure(text=text, fg=self.TEXT if error else self.MUTED)
-
-    def _show_panel(self, settings: bool) -> None:
-        if self._panel_job is not None:
-            self.root.after_cancel(self._panel_job)
-            self._panel_job = None
-        self._settings_open = settings
-        if settings:
-            self._load_settings()
-            self._message("")
-            self.recent_card.pack_forget()
-            self.settings_card.pack(fill="x", pady=(12, 0))
-        else:
-            self.settings_card.pack_forget()
-            self.recent_card.pack(fill="x", pady=(12, 0))
-
-    # ---------------------------------------------------------------- actions
-    def _toggle(self) -> None:
-        self.engine.set_paused(not self.engine.paused)
-        self.refresh_now()
-
-    def _toggle_settings(self) -> None:
-        self._show_panel(not self._settings_open)
-
-    def _quit(self) -> None:
-        if self.on_quit:
-            self.on_quit()
-
-    def _on_close(self) -> None:
-        # With a visible tray icon, closing the window only hides it; without
-        # one there would be no way back, so it ends the app.
-        if self.holder.get("can_hide") and tray_host_available():
-            self.hide()
-        else:
-            self._quit()
-
-    def _save_settings(self) -> None:
-        """Check the values, then the account online (off the UI thread), then
-        save. Problems are shown next to the Save button."""
-        if self._checking:
-            return
-        values = {k: v.get().strip() for k, v in self.vars.items()}
-        try:
-            cfg = validate_config({**self.engine.cfg, **values}, require_user=True, strict=True)
-        except ConfigError as exc:
-            self._message(f"{exc}.", error=True)
-            return
-        user, token = cfg["listenbrainz_user"], cfg["listenbrainz_token"]
-        old = self.engine.cfg
-        if (user, token) == (old.get("listenbrainz_user"), old.get("listenbrainz_token")):
-            self._apply_settings(values, "Saved")
-            return
-        self._checking = True
-        self._message("Checking your account…")
-
-        def check() -> None:
-            problem, message = None, "Saved"
-            try:
-                problem = self.engine.check_account(user, token)
-            except Exception as exc:  # offline: don't block saving
-                self.log.info("could not check the account: %s", exc)
-                message = "Saved, but ListenBrainz can't be reached to check the name"
-            self._check_result = (values, problem, message)  # picked up by _poll
-
-        threading.Thread(target=check, name="check-account", daemon=True).start()
-
-    def _finish_check(self) -> None:
-        result, self._check_result = self._check_result, None
-        if result is None:
-            return
-        self._checking = False
-        values, problem, message = result
-        if not self._settings_open:
-            return  # closed while checking: treat it as cancelled
-        if problem:
-            self._message(problem, error=True)
-        else:
-            self._apply_settings(values, message)
-
-    def _apply_settings(self, values: dict[str, str], message: str) -> None:
-        try:
-            self.engine.apply_settings(values)
-        except Exception as exc:
-            self._message(f"Could not save: {exc}", error=True)
-            return
-        self._load_settings()  # show the values as they were stored
-        self._message(message)
-        if self._panel_job is not None:
-            self.root.after_cancel(self._panel_job)
-        self._panel_job = self.root.after(
-            1200 if message == "Saved" else 3500, lambda: self._show_panel(False))
-
-    def show(self) -> None:
-        self.root.deiconify()
-        self.root.lift()
-        try:
-            self.root.attributes("-topmost", True)
-            self.root.after(200, lambda: self.root.attributes("-topmost", False))
-        except tk.TclError:
-            pass
-        self.refresh_now()
-
-    def hide(self) -> None:
-        self.root.withdraw()
-
-    def start_poll(self) -> None:
-        self._poll()
-
-    def _poll(self) -> None:
-        try:
-            if self.holder.get("quit"):
-                self.root.destroy()
-                return
-            self._finish_check()
-            if self.holder.get("show"):
-                self.holder["show"] = False
-                self.show()
-            elif self.root.state() != "withdrawn":
-                self.refresh_now()
-        except tk.TclError:
-            return
-        finally:
-            try:
-                self.root.after(250, self._poll)
-            except tk.TclError:
-                pass
-
-    # ---------------------------------------------------------------- refresh
-    def _draw_chip(self, state: str) -> None:
-        from tkinter import font as tkfont
-
-        c = self.chip
-        c.delete("all")
-        text = self.STATE_TEXT.get(state, state.upper())
-        font = self._f(8, "bold")
-        width = int(c["width"])
-        pill = tkfont.Font(root=self.root, font=font).measure(text) + 40
-        x0, x1, r = width - pill, width - 1, 12
-        fill, rim = "#151515", "#2e2e2e"
-        c.create_oval(x0, 1, x0 + 2 * r, 25, fill=fill, outline=rim)
-        c.create_oval(x1 - 2 * r, 1, x1, 25, fill=fill, outline=rim)
-        c.create_rectangle(x0 + r, 1, x1 - r, 25, fill=fill, outline="")
-        c.create_line(x0 + r, 1, x1 - r, 1, fill=rim)
-        c.create_line(x0 + r, 25, x1 - r, 25, fill=rim)
-        mx, my = x0 + 15, 13
-        if state == "paused":
-            c.create_rectangle(mx - 4, my - 4, mx - 1, my + 4, fill=self.TEXT, outline="")
-            c.create_rectangle(mx + 1, my - 4, mx + 4, my + 4, fill=self.TEXT, outline="")
-        elif state == "error":
-            c.create_text(mx, my, text="!", fill=self.TEXT, font=self._f(10, "bold"))
-        elif state == "mirroring":
-            c.create_oval(mx - 4, my - 4, mx + 4, my + 4, fill=self.TEXT, outline="")
-        else:
-            c.create_oval(mx - 4, my - 4, mx + 4, my + 4, outline=self.MUTED, width=1.5)
-        c.create_text(mx + 10, my, text=text, anchor="w", font=font,
-                      fill=self.MUTED if state == "idle" else self.TEXT)
-
-    def _draw_links(self, snap: Snapshot) -> None:
-        states = {
-            "ListenBrainz": (snap.listenbrainz_ok, {
-                True: "ListenBrainz is answering",
-                False: "ListenBrainz is not answering, or doesn't know this account",
-                None: "ListenBrainz has not been checked yet",
-            }),
-            "Spotify": (snap.spotify_ok, {
-                True: "Spotify is connected",
-                False: "Spotify is not connected. Open it, or re-run setup.sh if it is open.",
-            }),
-        }
-        for name, (ok, tips) in states.items():
-            if self._shown.get(name) == (ok,):
-                continue
-            self._shown[name] = (ok,)
-            label, tip = self.links[name]
-            # Shape as well as brightness, so it doesn't rely on shade alone.
-            mark = {True: "●", False: "✕", None: "○"}[ok]
-            label.configure(text=f"{mark} {name}", fg=self.TEXT if ok else self.MUTED)
-            tip.text = tips[ok]
-
-    def refresh_now(self) -> None:
-        snap = self.engine.snapshot()
-        state = "paused" if snap.paused else snap.state
-        if self._shown.get("chip") != state:
-            self._shown["chip"] = state
-            self._draw_chip(state)
-
-        if snap.name:
-            title, artist = snap.name, snap.artist
-        elif state == "paused":
-            title, artist = "Paused", "Resume to mirror again"
-        elif state == "error":
-            title, artist = "Not mirroring", snap.note
-        else:
-            title, artist = "Nothing playing", "Waiting for ListenBrainz"
-        key = (title, artist)
-        if self._shown.get("now") != key:
-            self._shown["now"] = key
-            self.title_label.configure(
-                text=wrap_ellipsize(title, self._measure(15, "bold"), self.TEXT_W, 2))
-            self.artist_label.configure(
-                text=wrap_ellipsize(artist, self._measure(11), self.TEXT_W, 1 if snap.name else 3))
-            self.now_tip.text = f"{title}\n{artist}" if snap.name else ""
-        if snap.note and snap.note != artist:
-            meta = snap.note
-        elif snap.last_poll:
-            meta = "Last checked " + time.strftime("%H:%M:%S", time.localtime(snap.last_poll))
-        else:
-            meta = ""
-        if self._shown.get("meta") != meta:
-            self._shown["meta"] = meta
-            self.meta_label.configure(
-                text=wrap_ellipsize(meta, self._measure(9), self.TEXT_W, 2))
-        self._draw_links(snap)
-
-        if snap.cover_seq != self._cover_seq:
-            self._cover_seq = snap.cover_seq
-            self.img_cover = None
-            if snap.cover:
-                try:
-                    self.img_cover = tk.PhotoImage(
-                        master=self.root, data=base64.b64encode(snap.cover).decode("ascii"),
-                        format="png",
-                    )
-                except tk.TclError:
-                    self.img_cover = None
-            self.cover_label.configure(image=self.img_cover or self.img_no_cover)
-
-        self.toggle_button.set_images(self.img_play if snap.paused else self.img_pause)
-        self.toggle_button.tooltip.text = "Resume mirroring" if snap.paused else "Pause mirroring"
-
-        if not self._settings_open:
-            now = time.time()
-            bold, normal, small = (
-                self._measure(10, "bold"), self._measure(10), self._measure(9))
-            for i, (name_l, artist_l, when_l, tip) in enumerate(self.recent_rows):
-                name, artist, ts = snap.recent[i] if i < len(snap.recent) else ("", "", 0)
-                when = ago(ts, now)
-                vals = (name, artist, when)
-                if self._shown.get(f"r{i}") == vals:
-                    continue
-                self._shown[f"r{i}"] = vals
-                # The title gets up to 60% of the row, the artist the rest.
-                room = self.ROW_W - small(when) - 28
-                short = ellipsize(
-                    name, bold, max(room * 3 // 5, room - normal(artist)))
-                name_l.configure(text=short)
-                artist_l.configure(text=ellipsize(artist, normal, room - bold(short)))
-                when_l.configure(text=when)
-                tip.text = f"{name}\n{artist}" if name else ""
-            empty = not snap.recent
-            if self._shown.get("empty") != empty:
-                self._shown["empty"] = empty
-                if empty:
-                    self.recent_empty.pack(anchor="w")
-                else:
-                    self.recent_empty.pack_forget()
-
-
 def run_app(
     cfg: dict[str, Any],
     cfg_file: Path,
@@ -2351,6 +1851,8 @@ def run_app(
         log.error("no display available for UI: %s", exc)
         return 1
     root.withdraw()
+    from .window import StatusWindow  # needs this module fully loaded
+
     app = StatusWindow(root, engine, log, holder)
     state_lock = threading.RLock()  # a signal can interrupt shutdown() itself
     stopped = threading.Event()

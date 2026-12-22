@@ -53,13 +53,13 @@
     await sleep(i < 300 ? 100 : 1000);
   }
 
-  // Album cover closest to 300 px (shown at 84 px, sharp on HiDPI too).
+  // Album cover closest to 640 px (shown at 352 px).
   function pickImage(sources) {
     let best = null;
     for (const s of sources || []) {
       if (!s || !s.url) continue;
       const w = Number(s.width) || 300;
-      if (!best || Math.abs(w - 300) < Math.abs(best.w - 300)) best = { url: s.url, w };
+      if (!best || Math.abs(w - 640) < Math.abs(best.w - 640)) best = { url: s.url, w };
     }
     return best ? best.url : "";
   }

@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 from helpers import LOG, app
+from ghost_tray import window
 from ghost_tray.matching import MATCH_THRESHOLD, match_score
 
 SAME = [
@@ -63,8 +64,8 @@ class SmallThingsTest(unittest.TestCase):
             app.validate_config(raw, require_user=True, strict=True)
 
     def test_text_fits(self):
-        self.assertEqual(app.ellipsize("abcdef", len, 4), "abc…")
-        self.assertEqual(app.wrap_ellipsize("aa bb cc dd ee", len, 5, 2), "aa bb\ncc d…")
+        self.assertEqual(window.ellipsize("abcdef", len, 4), "abc…")
+        self.assertEqual(window.wrap_ellipsize("aa bb cc dd ee", len, 5, 2), "aa bb\ncc d…")
 
 
 if __name__ == "__main__":
