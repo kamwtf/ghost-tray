@@ -25,7 +25,7 @@ class FakeSpotify:
         self.base = f"http://127.0.0.1:{port}"
         self.library = library
         self.uri, self.name, self.artist = "", "", ""
-        self.playing, self.volume, self.position = False, 70, 0
+        self.playing, self.volume, self.position, self.duration = False, 70, 0, 300_000
         self.pause_works = self.search_works = self.online = True
         self.commands = []
         self.closed = False
@@ -55,7 +55,8 @@ class FakeSpotify:
         if name == "state":
             return {"data": {
                 "playing": self.playing, "uri": self.uri, "name": self.name,
-                "artist": self.artist, "progress": self.position, "volume": self.volume,
+                "artist": self.artist, "progress": self.position,
+                "duration": self.duration, "volume": self.volume,
             }}
         if name == "search":
             if not self.search_works:

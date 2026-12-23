@@ -51,6 +51,8 @@ DEFAULTS: dict[str, Any] = {
 LB_GRACE = 20.0  # seconds of ListenBrainz errors to ride out before pausing
 START_GRACE = 12.0  # seconds Spotify gets to actually start a track
 END_SLACK_MS = 3000  # a track this close to its end counts as finished
+# Spotify's crossfade loads the next track up to 12 s before the end.
+CROSSFADE_SLACK_MS = 13_000
 
 # Album covers: Deezer's public search API first (no account or key needed),
 # then the cover from Spotify's own search result. Images are only downloaded
@@ -888,6 +890,8 @@ class Playback:
     seen: bool = False  # Spotify confirmed it is playing this track
     progress_ms: float = 0.0
     progress_at: float = 0.0
+    playing: bool = True  # was it playing when we last looked?
+    over: bool = False  # another song has played since; its timing is stale
 
     def expected_ms(self, now: float) -> float:
         """Where playback should be now if it simply kept running."""
@@ -895,8 +899,17 @@ class Playback:
             return self.progress_ms + (now - self.progress_at) * 1000
         return (now - self.sent) * 1000
 
-    def ended(self, now: float) -> bool:
-        return self.duration_ms > 0 and self.expected_ms(now) >= self.duration_ms - END_SLACK_MS
+    def ended(self, now: float, slack_ms: int = END_SLACK_MS) -> bool:
+        return self.duration_ms > 0 and self.expected_ms(now) >= self.duration_ms - slack_ms
+
+    def saw(self, state: dict[str, Any], now: float) -> None:
+        """Note where Spotify says this track is."""
+        try:
+            self.progress_ms = float(state.get("progress") or 0.0)
+        except (TypeError, ValueError):
+            self.progress_ms = 0.0
+        self.seen, self.progress_at = True, now
+        self.playing = bool(state.get("playing"))
 
 
 @dataclass
@@ -954,6 +967,7 @@ class Engine:
         self._last_poll = 0.0
         self._play: Playback | None = None  # what we started, while it matters
         self._client_active = False  # Spotify may be playing because of us
+        self._left: Playback | None = None  # what we left paused in Spotify
         self._pause_failed = False
         self._hold: Hold | None = None
         self._clock: Playback | None = None  # remembers timing across pauses
@@ -965,6 +979,8 @@ class Engine:
         self._applied_volume: int | None = None
         self._restore_file = config_file.with_name("restore-volume")
         self._saved_volume: int | None = self._read_saved_volume()
+        if self._saved_volume is not None:
+            self._client_active = True  # the last run ended without cleaning up
         self._on_change: list[Callable[[], None]] = []
         self._recent: list[tuple[str, str, int]] = []
         self._recent_raw: list[dict[str, Any]] = []
@@ -1181,6 +1197,68 @@ class Engine:
         self._save_volume(None)
 
     # ------------------------------------------------------------- Spotify
+    @staticmethod
+    def _same_song(state: dict[str, Any], play: Playback) -> bool:
+        """Spotify may swap in a regional copy, so the name counts too."""
+        return str(state.get("uri") or "") == play.uri or any(
+            bool(state.get("name"))
+            and norm_text(str(state["name"])) == norm_text(name)
+            and artist_score(artist, str(state.get("artist") or "")) >= 0.9
+            for name, artist in (
+                (play.name, play.artist), (play.found_name, play.found_artist))
+            if name
+        )
+
+    def _leave(self, state: dict[str, Any]) -> None:
+        """Remember what stays loaded in Spotify after we paused it."""
+        uri = str(state.get("uri") or "")
+        self._left = None
+        if not uri or uri.startswith("spotify:ad:"):
+            return
+        try:
+            duration_ms = int(float(state.get("duration") or 0))
+        except (TypeError, ValueError, OverflowError):
+            duration_ms = 0
+        play = self._play or self._clock
+        if duration_ms <= 0 and play is not None and self._same_song(state, play):
+            duration_ms = play.duration_ms
+        now = time.monotonic()
+        left = Playback(
+            key="", name=str(state.get("name") or ""), artist=str(state.get("artist") or ""),
+            uri=uri, duration_ms=duration_ms, began=now, began_wall=time.time(), sent=now,
+        )
+        left.saw(state, now)
+        left.playing = False
+        self._left = left
+
+    def _guard(self) -> None:
+        """Keep an accidental "play" (Spotify's notification, a media key) from
+        running on. What we left in Spotify may play to its end, but Autoplay
+        must not follow. Picking any other music ends the watch."""
+        left = self._left
+        if left is None or self._client_active or not self.bridge.extension_connected():
+            return
+        try:
+            state = self.bridge.state()
+            now = time.monotonic()
+            if str(state.get("uri") or "").startswith("spotify:ad:"):
+                return
+            if self._same_song(state, left):
+                left.saw(state, now)
+                hold = self._hold
+                if left.playing and hold is not None and hold.reason == "user":
+                    self._hold = None  # paused and resumed in Spotify: carry on
+            elif not state.get("playing"):
+                return
+            elif left.playing and left.ended(now, CROSSFADE_SLACK_MS):
+                self.bridge.pause()
+                self._leave(state)
+                self.log.info("stopped Spotify's autoplay")
+            else:
+                self._left = None  # the user picked something
+        except BridgeError as exc:
+            self.log.info("could not check on Spotify: %s", exc)
+
     def _whose(self, state: dict[str, Any], play: Playback | None) -> str:
         """What is loaded in Spotify: "ours", "ad", "auto" (Spotify carried on
         by itself after our track) or "user" (someone picked other music)."""
@@ -1188,17 +1266,12 @@ class Engine:
         if uri.startswith("spotify:ad:"):
             return "ad"
         if play is None:
-            return "user"
-        if uri == play.uri or any(
-            state.get("name")
-            and norm_text(str(state["name"])) == norm_text(name)
-            and artist_score(artist, str(state.get("artist") or "")) >= 0.9
-            for name, artist in (
-                (play.name, play.artist), (play.found_name, play.found_artist))
-            if name
-        ):
-            return "ours"  # same song; Spotify may swap in a regional copy
-        if play.ended(time.monotonic()):
+            # Left over from a run that crashed: still at our silent volume?
+            leftover = self._client_active and volume_of(state) == self.volume
+            return "auto" if leftover else "user"
+        if self._same_song(state, play):
+            return "ours"
+        if play.ended(time.monotonic(), CROSSFADE_SLACK_MS):
             return "auto"
         if play.duration_ms <= 0 and volume_of(state) == self._applied_volume:
             return "auto"  # unknown length, still at our volume
@@ -1210,6 +1283,7 @@ class Engine:
         did not confirm; the caller's next tick tries again."""
         with self._client_lock:
             if not self._client_active and self._saved_volume is None:
+                self._pause_failed = False
                 return True
             if not self.bridge.extension_connected():
                 # Spotify is closed. Keep the flags so that a reconnecting
@@ -1218,9 +1292,13 @@ class Engine:
                 return False
             try:
                 state = self.bridge.state()
-                if self._client_active and state.get("playing"):
+                if self._client_active:
                     if self._whose(state, self._play or self._clock) != "user":
-                        self.bridge.pause()
+                        if state.get("playing"):
+                            self.bridge.pause()
+                        self._leave(state)
+                    else:
+                        self._left = None
                 self._client_active = False
                 self._restore_volume(state)
             except Exception as exc:
@@ -1284,6 +1362,7 @@ class Engine:
 
     def _settle_paused(self) -> None:
         self._release()
+        self._left = None  # mirroring is off: Spotify is all the user's
         self._set_state(
             "paused", note="Couldn't pause Spotify. Trying again." if self._pause_failed else ""
         )
@@ -1383,7 +1462,8 @@ class Engine:
             return
         with self._client_lock:
             self._release()
-            self._hold = None
+            if self._hold is not None and self._hold.reason != "user":
+                self._hold = None
         self._show_cover(None)
         self._set_state("error", track=("", ""), note=exc.friendly)
 
@@ -1410,15 +1490,12 @@ class Engine:
             self._set_state("mirroring", track=track, note="Spotify is playing an ad")
             return
         if whose == "ours" and playing:
-            try:
-                progress = float(state.get("progress") or 0.0)
-            except (TypeError, ValueError):
-                progress = 0.0
+            before = play.progress_ms if play.seen and play.ended(now) else 0.0
+            play.saw(state, now)
             # Spotify set to repeat: our track finished and began again.
-            if play.seen and play.ended(now) and progress + 5000 < play.progress_ms:
+            if play.progress_ms + 5000 < before:
                 self._finish(play)
                 return
-            play.seen, play.progress_ms, play.progress_at = True, progress, now
             self._logged.pop("bridge", None)
             self._sync_volume(state)
             self._set_state("mirroring", track=track)
@@ -1469,7 +1546,7 @@ class Engine:
         """When ListenBrainz logs the finished song a second time, it is on
         repeat. Returns when that play began (Unix time)."""
         clock = self._clock
-        if clock is None or clock.key != key or clock.duration_ms <= 0:
+        if clock is None or clock.over or clock.key != key or clock.duration_ms <= 0:
             return None
         length = clock.duration_ms / 1000
         for item in self._recent_raw:
@@ -1489,6 +1566,9 @@ class Engine:
                 if self.paused:
                     self._settle_paused()
             return
+        with self._client_lock:
+            if not self.paused and not self.stop_event.is_set():
+                self._guard()
         with self.lock:
             client = self.listenbrainz
         if not client.user:
@@ -1536,6 +1616,12 @@ class Engine:
             self._supervise(play)
             return
         track = (info["name"], info["artist"])
+        clock = self._clock
+        if clock is not None and clock.key != key and not (
+            info.get("on_spotify")  # maybe our own playback, spelled differently
+            and match_score(clock.name, clock.artist, *track) >= MATCH_THRESHOLD
+        ):
+            clock.over = True  # if it comes back, it starts from the beginning
         repeat_began: float | None = None
         hold = self._hold
         if hold is not None and hold.key == key:
@@ -1566,13 +1652,14 @@ class Engine:
         self, key: str, track: tuple[str, str], info: dict[str, Any], repeat_began: float | None
     ) -> None:
         label = f"{track[1]} — {track[0]}"
-        previous = self._play
+        previous = self._play or (self._clock if self._client_active else None)
         try:
             state = self.bridge.state()
             if (
                 state.get("playing")
                 and self._whose(state, previous) == "user"
                 and (volume_of(state) or 0) > 0
+                and not (self._left is not None and self._same_song(state, self._left))
             ):
                 self._client_active = False
                 self._play = None
@@ -1624,6 +1711,7 @@ class Engine:
         # Mark active before sending play: if the command is delivered but its
         # reply is lost or late, we still pause Spotify later.
         self._client_active = True
+        self._left = None
         now = time.monotonic()
         play = Playback(
             key=key, name=track[0], artist=track[1], uri=resolved["uri"],
@@ -1633,7 +1721,7 @@ class Engine:
             found_artist=str(resolved.get("artist") or ""),
         )
         self._play = play
-        if self._clock is None or self._clock.key != key or repeat_began is not None:
+        if self._clock is None or self._clock.over or self._clock.key != key or repeat_began is not None:
             self._clock = play
         self._hold = None
         try:
@@ -1654,7 +1742,7 @@ class Engine:
         to a song after a pause joins it where the music app is now."""
         if repeat_began is not None:
             position = int((time.time() - repeat_began) * 1000)
-        elif self._clock is not None and self._clock.key == key:
+        elif self._clock is not None and self._clock.key == key and not self._clock.over:
             position = int((time.monotonic() - self._clock.began) * 1000)
         else:
             position = self.lead_in_ms
