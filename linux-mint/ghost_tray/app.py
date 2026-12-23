@@ -50,6 +50,7 @@ DEFAULTS: dict[str, Any] = {
 
 LB_GRACE = 20.0  # seconds of ListenBrainz errors to ride out before pausing
 START_GRACE = 12.0  # seconds Spotify gets to actually start a track
+MAX_STARTS = 3  # give up on a song Spotify won't start after this many tries
 END_SLACK_MS = 3000  # a track this close to its end counts as finished
 # Spotify's crossfade loads the next track up to 12 s before the end.
 CROSSFADE_SLACK_MS = 13_000
@@ -73,11 +74,11 @@ def config_path() -> Path:
     return Path.home() / ".config" / "ghost-tray" / "config.json"
 
 
-# key -> (friendly label, minimum allowed value)
-NUMBER_RULES: dict[str, tuple[str, float]] = {
-    "poll_interval": ("Poll interval", 1.0),
-    "min_track_seconds": ("Skip-under value", 0.0),
-    "lead_in_seconds": ("Start position", 0.0),
+# key -> (friendly label, minimum, maximum allowed value)
+NUMBER_RULES: dict[str, tuple[str, float, float]] = {
+    "poll_interval": ("Poll interval", 1.0, 3600.0),
+    "min_track_seconds": ("Skip-under value", 0.0, 86400.0),
+    "lead_in_seconds": ("Start position", 0.0, 86400.0),
 }
 
 
@@ -88,7 +89,7 @@ def validate_config(
 
     The single source of truth for config rules, shared by the config file
     loader and the GUI's Save settings button. Raises ConfigError. `strict`
-    rejects an out-of-range volume instead of clamping it.
+    rejects a volume or number that is too large instead of clamping it.
     """
     cfg = dict(DEFAULTS)
     cfg.update(raw)
@@ -96,14 +97,16 @@ def validate_config(
     cfg["listenbrainz_token"] = str(cfg.get("listenbrainz_token") or "").strip()
     if require_user and not cfg["listenbrainz_user"]:
         raise ConfigError("ListenBrainz username is required")
-    for key, (label, minimum) in NUMBER_RULES.items():
+    for key, (label, minimum, maximum) in NUMBER_RULES.items():
         try:
             value = float(str(cfg[key]).strip())
         except (TypeError, ValueError) as exc:
             raise ConfigError(f"{label} ({key}) must be a number") from exc
         if not math.isfinite(value) or value < minimum:
             raise ConfigError(f"{label} ({key}) must be at least {minimum:g}")
-        cfg[key] = value
+        if strict and value > maximum:
+            raise ConfigError(f"{label} ({key}) must be at most {maximum:g}")
+        cfg[key] = min(value, maximum)
     try:
         volume = float(str(cfg["volume_percent"]).strip())
         if not math.isfinite(volume) or (strict and not 0 <= volume <= 100):
@@ -970,6 +973,7 @@ class Engine:
         self._left: Playback | None = None  # what we left paused in Spotify
         self._pause_failed = False
         self._hold: Hold | None = None
+        self._failed_starts: tuple[str, int] = ("", 0)  # (key, how often)
         self._clock: Playback | None = None  # remembers timing across pauses
         # Songs the user matched by hand: key -> track, or None for "never".
         self._matches_file = config_file.with_name("matches.json")
@@ -1273,6 +1277,8 @@ class Engine:
             return "ours"
         if play.ended(time.monotonic(), CROSSFADE_SLACK_MS):
             return "auto"
+        if not play.seen and volume_of(state) is not None and volume_of(state) == self._applied_volume:
+            return "auto"  # Spotify could not play ours and put on another
         if play.duration_ms <= 0 and volume_of(state) == self._applied_volume:
             return "auto"  # unknown length, still at our volume
         return "user"
@@ -1490,6 +1496,7 @@ class Engine:
             self._set_state("mirroring", track=track, note="Spotify is playing an ad")
             return
         if whose == "ours" and playing:
+            self._failed_starts = ("", 0)
             before = play.progress_ms if play.seen and play.ended(now) else 0.0
             play.saw(state, now)
             # Spotify set to repeat: our track finished and began again.
@@ -1506,6 +1513,17 @@ class Engine:
         if not play.seen:
             if now - play.sent < START_GRACE:
                 return  # still loading
+            key, tries = self._failed_starts
+            tries = tries + 1 if key == play.key else 1
+            self._failed_starts = (play.key, tries)
+            if tries >= MAX_STARTS:
+                self._failed_starts = ("", 0)
+                self.log.info("skip: Spotify won't play %s — %s", play.artist, play.name)
+                self._show_cover(None)
+                self._hold_track(
+                    play.key, "skipped", track, "skipped", "Spotify can't play this song",
+                    "Wouldn't play")
+                return
             self._log_once("bridge", f"Spotify did not start {play.artist} — {play.name}; retrying")
             self._release()
             self._play = None

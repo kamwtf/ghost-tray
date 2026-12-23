@@ -343,6 +343,31 @@ class EngineTest(unittest.TestCase):
         self.engine._tick()
         self.assertFalse(self.spotify.playing)
 
+    def test_a_song_put_on_instead_of_an_unplayable_one_is_stopped(self):
+        self.start()
+        self.spotify.load("spotify:track:other", "Other", "Someone")
+        self.engine._play.sent -= 13
+        self.engine._tick()
+        self.assertEqual((self.spotify.playing, self.spotify.volume), (False, 70))
+
+    def test_gives_up_on_a_song_that_never_starts(self):
+        self.setup_engine()
+        self.lb.playing = song()
+        for _ in range(12):
+            self.engine._tick()
+            self.spotify.playing = False
+            if self.engine._play:
+                self.engine._play.sent -= 13
+        self.assertEqual(self.spotify.commands.count("play"), app.MAX_STARTS)
+        self.assertEqual(self.shown(), ("skipped", "Nights", "Spotify can't play this song"))
+
+    def test_absurd_numbers_are_refused_or_limited(self):
+        for key in app.NUMBER_RULES:
+            with self.assertRaises(app.ConfigError):
+                app.validate_config({key: "1e308"}, require_user=False, strict=True)
+            limited = app.validate_config({key: "1e308"}, require_user=False)
+            self.assertLessEqual(limited[key], 86400)
+
     def test_history_and_progress(self):
         self.start()
         self.spotify.position = 60_000

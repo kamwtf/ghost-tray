@@ -125,6 +125,14 @@
     return true;
   }
 
+  function getProgress() {
+    try {
+      return Number(Spicetify.Player.getProgress()) || 0;
+    } catch (err) {
+      return 0;
+    }
+  }
+
   function getState() {
     let d = {};
     try {
@@ -134,22 +142,13 @@
     }
     const item = d.item || {};
     const dur = item.duration || {};
-    let progress = 0;
-    try {
-      progress =
-        typeof Spicetify.Player.getProgress === "function"
-          ? Spicetify.Player.getProgress()
-          : 0;
-    } catch (err) {
-      progress = 0;
-    }
     return {
       playing: isPlaying(),
       volume: getVolume(),
       uri: item.uri || null,
       name: item.name || null,
       artist: (item.artists || []).map((a) => a.name).filter(Boolean).join(", ") || null,
-      progress,
+      progress: getProgress(),
       duration: Number(dur.milliseconds || item.duration_ms || 0),
     };
   }
@@ -208,6 +207,7 @@
       const position = Number(params.position_ms || 0);
       if (!uri) return { ok: false, error: "missing uri" };
       const before = currentUri();
+      const progress = getProgress();
       await Promise.resolve(Spicetify.Player.playUri(uri));
       // Seek only once the new track is loaded, or the old one gets the seek.
       // Spotify may load a regional copy under another URI.
@@ -215,6 +215,10 @@
         const now = currentUri();
         return now === uri || (now !== before && now.startsWith("spotify:track:"));
       }, 4000);
+      if (before === uri) {
+        // The same song again: its URI doesn't change, so wait for it to restart.
+        await waitFor(() => getProgress() + 1000 < progress, 1500);
+      }
       if (loaded && Number.isFinite(position) && position > 0) {
         await waitFor(isPlaying, 1500);
         try {

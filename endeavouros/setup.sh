@@ -111,6 +111,9 @@ install_spotify() {
     return 1
   fi
   say "installing Spotify from AUR with $AUR_HELPER"
+  # The package checks Spotify's signature, so its current key must be known.
+  curl -fsSL https://download.spotify.com/debian/pubkey_5384CE82BA52C83A.asc \
+    | gpg --import >/dev/null 2>&1 || warn "could not import Spotify's signing key"
   "$AUR_HELPER" -S --noconfirm spotify \
     || warn "spotify install failed; install the AUR 'spotify' package manually"
 }

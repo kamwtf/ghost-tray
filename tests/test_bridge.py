@@ -3,6 +3,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import unittest
 
 import requests
@@ -84,6 +85,9 @@ class BridgeSecurityTest(unittest.TestCase):
         self.assertEqual(found["uri"], "spotify:track:1")
         self.assertTrue(self.bridge.play(found["uri"], 2000)["loaded"])
         self.assertEqual(self.bridge.state()["progress"], 2000)  # the seek hit the new track
+        self.assertTrue(self.bridge.play(found["uri"], 5000)["loaded"])
+        time.sleep(0.7)
+        self.assertEqual(self.bridge.state()["progress"], 5000)  # also when it restarts
         self.bridge.set_volume(0)
         self.bridge.pause()
         state = self.bridge.state()
