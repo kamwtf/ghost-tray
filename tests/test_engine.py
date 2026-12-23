@@ -201,6 +201,173 @@ class EngineTest(unittest.TestCase):
         self.engine._tick()
         self.assertEqual(self.spotify.uri, "spotify:track:1")
 
+    def autoplay(self):
+        """The song in Spotify runs out and Autoplay loads another."""
+        self.engine._left.progress_ms = 299_000
+        self.spotify.load("spotify:track:auto", "Autoplay", "Someone")
+
+    def press_play_after_the_music_stopped(self):
+        self.start([track(), track("spotify:track:2", "Ivy")])
+        self.lb.playing = None
+        self.engine._tick()
+        self.spotify.playing = True
+        self.engine._tick()
+
+    def test_accidental_play_does_not_run_on(self):
+        self.press_play_after_the_music_stopped()
+        self.assertTrue(self.spotify.playing)  # the song itself may finish
+        self.autoplay()
+        self.engine._tick()
+        self.assertFalse(self.spotify.playing)
+        self.spotify.playing = True  # pressed again: same rule for this song
+        self.engine._tick()
+        self.assertTrue(self.spotify.playing)
+        self.engine._left.progress_ms = 299_000
+        self.spotify.load("spotify:track:auto2", "More", "Someone")
+        self.engine._tick()
+        self.assertFalse(self.spotify.playing)
+
+    def test_accidental_play_is_stopped_even_if_spotify_hides_the_length(self):
+        self.setup_engine()
+        self.spotify.duration = 0
+        self.lb.playing = song()
+        self.engine._tick()
+        self.lb.playing = None
+        self.engine._tick()
+        self.spotify.playing = True
+        self.engine._tick()
+        self.autoplay()
+        self.engine._tick()
+        self.assertFalse(self.spotify.playing)
+
+    def test_accidental_play_does_not_block_the_next_song(self):
+        self.press_play_after_the_music_stopped()
+        self.lb.playing = song("Ivy")
+        self.engine._tick()
+        self.assertEqual((self.spotify.uri, self.spotify.volume), ("spotify:track:2", 0))
+        self.lb.playing = None
+        self.engine._tick()
+        self.assertEqual((self.spotify.playing, self.spotify.volume), (False, 70))
+
+    def test_music_the_user_picks_after_a_pause_is_left_alone(self):
+        self.press_play_after_the_music_stopped()
+        self.spotify.load("spotify:track:mine", "My Song", "Me")
+        self.engine._tick()
+        self.spotify.load("spotify:track:mine2", "My Next Song", "Me")
+        self.engine._tick()
+        self.assertTrue(self.spotify.playing)
+        self.assertIsNone(self.engine._left)
+
+    def test_picking_music_long_after_a_song_ended_is_left_alone(self):
+        self.start()
+        self.near_end()
+        self.spotify.playing, self.spotify.position = False, 300_000
+        self.engine._tick()
+        self.engine._tick()
+        self.spotify.load("spotify:track:mine", "My Song", "Me")
+        self.engine._tick()
+        self.assertTrue(self.spotify.playing)
+
+    def test_pause_and_play_in_spotify_goes_back_to_silent(self):
+        self.start()
+        self.engine._tick()
+        self.spotify.playing = False
+        self.engine._tick()
+        self.assertIn("Paused in Spotify", self.shown()[2])
+        self.spotify.playing = True
+        self.engine._tick()
+        self.assertEqual((self.shown()[0], self.spotify.volume), ("mirroring", 0))
+
+    def test_spotify_is_not_watched_while_mirroring_is_paused(self):
+        self.start()
+        self.engine.set_paused(True)
+        wait_for(lambda: not self.spotify.playing)
+        self.engine._tick()
+        self.spotify.playing = True
+        self.engine._tick()
+        self.spotify.load("spotify:track:auto", "Autoplay", "Someone")
+        self.engine._tick()
+        self.assertTrue(self.spotify.playing)
+
+    def test_autoplay_after_a_crossfade_is_stopped(self):
+        self.start()
+        self.spotify.position = 292_000
+        self.engine._tick()
+        self.spotify.load("spotify:track:auto", "Autoplay", "Someone")
+        self.engine._tick()
+        self.assertFalse(self.spotify.playing)
+
+    def test_a_song_played_again_after_a_skipped_one_is_mirrored(self):
+        self.start()
+        self.lb.playing = song("Unknown Song")
+        self.engine._tick()
+        self.engine._clock.began -= 310
+        self.lb.playing = song()
+        self.engine._tick()
+        self.assertEqual((self.shown()[0], self.spotify.position), ("mirroring", 2000))
+
+    def test_a_slow_answer_at_audible_volume_is_recovered_from(self):
+        self.start(volume_percent=30)
+        self.engine._tick()
+        command = self.engine.bridge._command
+
+        def fail(*_args, **_kw):
+            raise app.BridgeError("timed out")
+
+        self.engine.bridge._command = fail
+        self.engine._tick()
+        self.engine.bridge._command = command
+        self.engine._tick()
+        self.assertEqual((self.shown()[0], self.spotify.volume), ("mirroring", 30))
+        self.lb.playing = None
+        self.engine._tick()
+        self.assertEqual((self.spotify.playing, self.spotify.volume), (False, 70))
+
+    def test_restart_after_a_crash_does_not_make_silent_music_audible(self):
+        self.start()
+        again = app.Engine(self.engine.cfg, self.engine.config_file, self.engine.log)
+        again.bridge, again.listenbrainz = self.engine.bridge, self.lb
+        self.lb.playing = None
+        again._tick()
+        self.assertEqual((self.spotify.playing, self.spotify.volume), (False, 70))
+
+    def test_a_song_paused_in_spotify_stays_paused_after_an_outage(self):
+        self.start()
+        self.engine._tick()
+        self.spotify.playing = False
+        self.engine._tick()
+        self.lb.error = app.ListenBrainzError("down")
+        self.engine._lb_last_ok -= 60
+        self.engine._tick()
+        self.lb.error = None
+        self.engine._tick()
+        self.assertFalse(self.spotify.playing)
+
+    def test_a_song_put_on_instead_of_an_unplayable_one_is_stopped(self):
+        self.start()
+        self.spotify.load("spotify:track:other", "Other", "Someone")
+        self.engine._play.sent -= 13
+        self.engine._tick()
+        self.assertEqual((self.spotify.playing, self.spotify.volume), (False, 70))
+
+    def test_gives_up_on_a_song_that_never_starts(self):
+        self.setup_engine()
+        self.lb.playing = song()
+        for _ in range(12):
+            self.engine._tick()
+            self.spotify.playing = False
+            if self.engine._play:
+                self.engine._play.sent -= 13
+        self.assertEqual(self.spotify.commands.count("play"), app.MAX_STARTS)
+        self.assertEqual(self.shown(), ("skipped", "Nights", "Spotify can't play this song"))
+
+    def test_absurd_numbers_are_refused_or_limited(self):
+        for key in app.NUMBER_RULES:
+            with self.assertRaises(app.ConfigError):
+                app.validate_config({key: "1e308"}, require_user=False, strict=True)
+            limited = app.validate_config({key: "1e308"}, require_user=False)
+            self.assertLessEqual(limited[key], 86400)
+
     def test_history_and_progress(self):
         self.start()
         self.spotify.position = 60_000

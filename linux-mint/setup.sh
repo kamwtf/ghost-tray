@@ -53,7 +53,8 @@ PKGS=(python3 python3-venv python3-pip python3-tk python3-gi gir1.2-gtk-3.0
   gir1.2-ayatanaappindicator3-0.1 curl gnupg ca-certificates git make gcc)
 if command -v apt-get >/dev/null 2>&1; then
   say "installing system packages: ${PKGS[*]}"
-  $SUDO apt-get update
+  # One broken third-party repository must not stop the whole setup.
+  $SUDO apt-get update || warn "apt-get update reported a problem; carrying on"
   $SUDO apt-get install -y "${PKGS[@]}"
 else
   die "apt-get not found; this setup.sh is the Linux Mint / Ubuntu build"
@@ -64,17 +65,34 @@ spotify_installed() {
   command -v spotify >/dev/null 2>&1 || dpkg -s spotify-client >/dev/null 2>&1
 }
 
+# Spotify replaces its signing key about once a year; without the current one
+# apt can neither install nor update Spotify. This one expires in February 2027.
+# The current key is listed at https://www.spotify.com/download/linux/
+SPOTIFY_KEY_URL="https://download.spotify.com/debian/pubkey_5384CE82BA52C83A.asc"
+SPOTIFY_KEYRING="/etc/apt/keyrings/spotify.gpg"
+SPOTIFY_LIST="/etc/apt/sources.list.d/spotify.list"
+
+install_spotify_key() {
+  local tmp ok=1
+  tmp="$(mktemp -d)"
+  if curl -fsSL "$SPOTIFY_KEY_URL" -o "$tmp/key.asc" \
+    && gpg --dearmor --yes -o "$tmp/key.gpg" "$tmp/key.asc"; then
+    $SUDO install -d -m 0755 "$(dirname "$SPOTIFY_KEYRING")" \
+      && $SUDO install -m 0644 "$tmp/key.gpg" "$SPOTIFY_KEYRING" && ok=0
+  fi
+  rm -rf "$tmp"
+  [[ "$ok" == "0" ]] || warn "could not fetch Spotify's signing key"
+  return "$ok"
+}
+
 install_spotify() {
   say "adding the Spotify apt repository and installing spotify-client"
-  $SUDO install -d -m 0755 /etc/apt/keyrings
-  if [[ ! -f /etc/apt/keyrings/spotify.gpg ]]; then
-    curl -fsSL https://download.spotify.com/debian/pubkey_C85668DF69375001.gpg \
-      | $SUDO gpg --dearmor --yes -o /etc/apt/keyrings/spotify.gpg
-  fi
-  echo "deb [signed-by=/etc/apt/keyrings/spotify.gpg] https://repository.spotify.com stable non-free" \
-    | $SUDO tee /etc/apt/sources.list.d/spotify.list >/dev/null
-  $SUDO apt-get update
-  $SUDO apt-get install -y spotify-client || warn "spotify-client install failed; install Spotify manually"
+  install_spotify_key || true
+  echo "deb [signed-by=${SPOTIFY_KEYRING}] https://repository.spotify.com stable non-free" \
+    | $SUDO tee "$SPOTIFY_LIST" >/dev/null
+  $SUDO apt-get update || warn "apt-get update reported a problem; carrying on"
+  # shellcheck disable=SC2086
+  $SUDO apt-get install -y ${1:-} spotify-client || warn "spotify-client install failed; install Spotify manually"
 }
 
 SPOTIFY_SKIPPED=0
@@ -82,7 +100,7 @@ if spotify_installed; then
   c="$(choose "Spotify is already installed. [K]eep / [R]einstall / [X] remove and skip? [K]" k krx)"
   case "$c" in
     r)
-      install_spotify
+      install_spotify --reinstall
       ;;
     x)
       say "removing spotify-client"
@@ -91,6 +109,10 @@ if spotify_installed; then
       ;;
     *)
       say "keeping existing Spotify: $(command -v spotify || echo spotify-client)"
+      # Our own older setups installed a key that has expired since.
+      if grep -qsF "$SPOTIFY_KEYRING" "$SPOTIFY_LIST"; then
+        install_spotify_key || true
+      fi
       ;;
   esac
 else

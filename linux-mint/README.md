@@ -52,6 +52,7 @@ Edit `~/.config/ghost-tray/config.json`:
 - Quit pauses Spotify before exiting.
 - The line at the bottom of the window shows whether ListenBrainz and Spotify are connected; click it for details.
 - If you start other music in Spotify yourself, ghost-tray steps aside and leaves it alone. Skipped songs show the reason.
+- If you press play on Spotify's notification or a media key by accident, only the song left there plays; Autoplay is stopped after it. Pick any other music in Spotify and it plays on as normal.
 - A song on repeat is mirrored again once ListenBrainz logs the second play.
 - On Cinnamon/MATE/XFCE the tray icon sits in the notification area; if the tray library is unavailable, the tkinter status window opens by itself.
 - After a Spotify update, re-run `./setup.sh` and restart Spotify.
