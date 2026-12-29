@@ -127,8 +127,13 @@ to another ("alt") Last.fm account instead.
 
 1. Create a Last.fm API account at https://www.last.fm/api/account/create
    (any account can own it) and note the **API key** and **shared secret**.
-2. Run the login helper and follow it. Log in to the browser as your **alt** account
-   when it opens the Last.fm page:
+2. Open the window, press the gear, then **Last.fm alt account…**. Enter your alt
+   account's username, the API key and the shared secret, and press **Connect**.
+   Last.fm opens in your browser: log in there as the **alt** account, allow access,
+   then press **Finish**. It applies at once, with no restart. If you allow access from
+   a different account, ghost-tray notices and asks you to try again.
+
+   No window? The same thing works in a terminal:
 
    ```bash
    cd ~/.local/share/ghost-tray && venv/bin/python -m ghost_tray lastfm-login

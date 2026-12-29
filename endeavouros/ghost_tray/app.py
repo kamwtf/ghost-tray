@@ -1093,24 +1093,57 @@ class Engine:
         # Whether Spotify has a song, as far as we found out (key -> bool).
         self._on_spotify: dict[str, bool] = {}
         self.alt: lastfm.AltScrobbler | None = None
-        if config.get("lastfm_alt_enabled"):
-            if all(config.get(k) for k in LASTFM_KEYS):
-                self.alt = lastfm.AltScrobbler(
-                    lastfm.LastfmClient(
-                        config["lastfm_alt_api_key"], config["lastfm_alt_api_secret"],
-                        config["lastfm_alt_session_key"],
-                    ),
-                    config_file.with_name("alt-scrobbles.json"),
-                    log,
-                    self._alt_fetch,
-                    self.spotify_has,
-                )
-            else:
-                log.warning(
-                    "lastfm_alt_enabled is on but the Last.fm keys are missing; "
-                    "run `python -m ghost_tray lastfm-login`")
+        self._running = False
+        self._setup_alt(config)
 
     # ------------------------------------------------------------- alt scrobbles
+    def _setup_alt(self, cfg: dict[str, Any]) -> None:
+        """(Re)start the alt Last.fm scrobbler to match the settings."""
+        old, self.alt = self.alt, None
+        if old is not None:
+            old.stop()
+        if not cfg.get("lastfm_alt_enabled"):
+            return
+        if not all(cfg.get(k) for k in LASTFM_KEYS):
+            self.log.warning(
+                "alt Last.fm scrobbles are on but not connected yet; "
+                "press Connect in Settings → Last.fm alt account")
+            return
+        self.alt = lastfm.AltScrobbler(
+            lastfm.LastfmClient(
+                cfg["lastfm_alt_api_key"], cfg["lastfm_alt_api_secret"],
+                cfg["lastfm_alt_session_key"],
+            ),
+            self.config_file.with_name("alt-scrobbles.json"),
+            self.log,
+            self._alt_fetch,
+            self.spotify_has,
+            previous=old,
+        )
+        if self._running:
+            self._start_alt()
+
+    def _start_alt(self) -> None:
+        if self.alt is not None:
+            self.log.info(
+                "alt scrobbles on: songs not on Spotify go to Last.fm user %s",
+                self.cfg.get("lastfm_alt_user") or "(unknown)")
+            self.alt.start()
+
+    def alt_status(self) -> str:
+        """One line about the alt Last.fm account, for the window."""
+        cfg = self.cfg
+        if not all(cfg.get(k) for k in LASTFM_KEYS):
+            return "Not connected yet"
+        who = cfg.get("lastfm_alt_user") or "your alt account"
+        if not cfg.get("lastfm_alt_enabled"):
+            return f"Connected as {who}, but turned off"
+        alt = self.alt
+        if alt is not None and alt.problem:
+            return f"Last.fm problem: {alt.problem}"
+        sent = alt.sent_total if alt is not None else 0
+        return f"Connected as {who}" + (f" · {sent} sent since start" if sent else "")
+
     def _alt_fetch(self, min_ts: int) -> list[dict[str, Any]]:
         with self.lock:
             client = self.listenbrainz
@@ -1558,6 +1591,8 @@ class Engine:
                 self._lb_last_ok = float("-inf")
                 self._lb_retry_at = float("-inf")
                 self._lb_ok = None
+            alt_changed = any(
+                cfg.get(k) != old.get(k) for k in (*LASTFM_KEYS, "lastfm_alt_enabled"))
             self._read_numbers(cfg)
             # Keep the current track playing; only re-check skipped tracks
             # (the skip threshold may have changed). Volume is re-applied by
@@ -1565,6 +1600,8 @@ class Engine:
             if self._hold is not None and self._hold.reason == "skipped":
                 self._hold = None
             self._logged.clear()
+        if alt_changed:
+            self._setup_alt(cfg)
         self._wake.set()
         self.log.info("settings saved and applied from GUI")
         return cfg
@@ -1931,11 +1968,8 @@ class Engine:
             self.log.info("ghost-bridge reachable at %s", self.bridge.base_url)
         except BridgeError as exc:
             self.log.warning("%s", exc)  # the message already says how to fix it
-        if self.alt is not None:
-            self.log.info(
-                "alt scrobbles on: songs not on Spotify go to Last.fm user %s",
-                self.cfg.get("lastfm_alt_user") or "(unknown)")
-            self.alt.start()
+        self._running = True
+        self._start_alt()
         while not self.stop_event.is_set():
             try:
                 self._tick()
@@ -1961,6 +1995,7 @@ class Engine:
         self._wake.set()
 
     def _shutdown(self) -> None:
+        self._running = False
         if self.alt is not None:
             self.alt.stop()
         with self._client_lock:

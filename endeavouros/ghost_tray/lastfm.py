@@ -150,8 +150,10 @@ class AltScrobbler:
         log: logging.Logger,
         fetch: Callable[[int], list[dict[str, Any]]],
         on_spotify: Callable[[dict[str, Any]], bool | None],
+        previous: "AltScrobbler | None" = None,
     ) -> None:
         self.client = client
+        self.previous = previous  # stopped one that may still be finishing
         self.state_file = state_file
         self.log = log
         self.fetch = fetch
@@ -219,6 +221,11 @@ class AltScrobbler:
         self._wake.set()
 
     def _run(self) -> None:
+        previous, self.previous = self.previous, None
+        if previous is not None and previous._thread is not None:
+            # Let it finish and save first, then pick up where it left off.
+            previous._thread.join(timeout=60)
+            self.last_ts, self.pending, self.done = self._load()
         backoff = CHECK_EVERY
         while not self.stop_event.is_set():
             try:
@@ -228,7 +235,7 @@ class AltScrobbler:
                 self.problem = str(exc)
                 if exc.permanent:
                     self.log.error(
-                        "alt scrobbles stopped: %s — run `python -m ghost_tray lastfm-login` again", exc)
+                        "alt scrobbles stopped: %s — press Connect in Settings → Last.fm alt account", exc)
                     return
                 self.log.info("alt scrobbles: %s; trying again later", exc)
                 backoff = min(600.0, backoff * 2)
