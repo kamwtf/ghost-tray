@@ -25,7 +25,8 @@
   const POLL_WAIT_S = 20;
   const RETRY_MS = 1000;
   const MIN_GAP_MS = 200;
-  const MAX_RESULTS = 8;
+  const MAX_RESULTS = 8; // default; ghost-tray asks for more when it wants them
+  const MAX_LIMIT = 30;
 
   // Current Spotify 1.2.63 (xpui-routes-search.js). setup.sh refreshes this.
   const DEFAULT_SEARCH_TRACKS_HASH =
@@ -87,6 +88,8 @@
       duration_ms:
         Number(t.duration && t.duration.totalMilliseconds) || 0,
       image: pickImage(album.coverArt && album.coverArt.sources),
+      album: album.name || "",
+      playable: !(t.playability && t.playability.playable === false),
     };
   }
 
@@ -180,7 +183,11 @@
     if (cmd.cmd === "search") {
       const q = params.q || "";
       if (!q) return { ok: false, error: "missing q" };
-      const r = await searchTracks(q, MAX_RESULTS);
+      const asked = Number(params.limit);
+      const limit = Number.isFinite(asked) && asked > 0
+        ? Math.min(MAX_LIMIT, Math.round(asked))
+        : MAX_RESULTS;
+      const r = await searchTracks(q, limit);
       // A rejected query (e.g. an outdated hash after a Spotify update) must
       // not look like "no such track".
       const errors = (r && r.errors) || [];
@@ -196,7 +203,7 @@
           r.data.searchV2.tracksV2.items) ||
         [];
       const items = raw
-        .slice(0, MAX_RESULTS)
+        .slice(0, limit)
         .map(trackFromSearch)
         .filter(Boolean);
       return { ok: true, data: { items } };

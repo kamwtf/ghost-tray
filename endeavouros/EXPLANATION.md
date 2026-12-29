@@ -118,6 +118,47 @@ Save the file (`Ctrl+O`, Enter, then `Ctrl+X` in nano).
 | `volume_percent` | Spotify volume while mirroring (default 0 = silent); your own volume is restored afterwards |
 | `bridge_token` | secret shared with the Spotify extension; written by setup, leave it alone |
 
+
+### Optional: scrobble songs Spotify doesn't have to a second Last.fm account
+
+Spotify scrobbles what it plays to your main Last.fm account by itself. Songs
+ghost-tray can't find on Spotify never get there, so ghost-tray can send those
+to another ("alt") Last.fm account instead.
+
+1. Create a Last.fm API account at https://www.last.fm/api/account/create
+   (any account can own it) and note the **API key** and **shared secret**.
+2. Open the window, press the gear, then **Last.fm alt account…**. Enter your alt
+   account's username, the API key and the shared secret, and press **Connect**.
+   Last.fm opens in your browser: log in there as the **alt** account, allow access,
+   then press **Finish**. It applies at once, with no restart. If you allow access from
+   a different account, ghost-tray notices and asks you to try again.
+
+   No window? The same thing works in a terminal:
+
+   ```bash
+   cd ~/.local/share/ghost-tray && venv/bin/python -m ghost_tray lastfm-login
+   systemctl --user restart ghost-tray.service
+   ```
+
+It saves the key, secret and session key in `config.json` (readable by you only).
+Keep them out of chats, screenshots and git.
+
+How it decides: it reads your finished ListenBrainz listens (the ones your music
+app's scrobbler already counted, with their real timestamps). A listen made on
+Spotify itself is skipped. Every other listen is scrobbled to the alt account
+only if Spotify has no match for it (or you picked "never mirror" under **Wrong
+song?**). While Spotify is closed the check waits, and nothing older than 13 days
+is sent. Only listens made after you turn it on are copied, never older history.
+What was sent is remembered in `~/.config/ghost-tray/alt-scrobbles.json`, so
+nothing is scrobbled twice. Turn it off with `"lastfm_alt_enabled": false`.
+
+| Key | What it means |
+|---|---|
+| `lastfm_alt_enabled` | `true` to scrobble songs that aren't on Spotify to the alt account |
+| `lastfm_alt_api_key` / `lastfm_alt_api_secret` | your Last.fm API key and shared secret |
+| `lastfm_alt_session_key` | written by `lastfm-login`; a permanent key for the alt account |
+| `lastfm_alt_user` | the alt account's name (shown in the log) |
+
 No Spotify client ID, secret, redirect URI, device name, or token is needed.
 
 ---

@@ -18,7 +18,7 @@ import time
 import tkinter as tk
 from typing import Any, Callable
 
-from . import glass
+from . import glass, lastfm
 from .app import (
     COVER_SIZE,
     ConfigError,
@@ -36,6 +36,12 @@ SETTINGS = (
     ("min_track_seconds", "Skip tracks shorter than", "Seconds, 0 never skips", None),
     ("lead_in_seconds", "Start position", "Seconds into the track", None),
 )
+LASTFM_SETTINGS = (
+    ("lastfm_alt_user", "Last.fm username", "Your alt account", None),
+    ("lastfm_alt_api_key", "API key", "last.fm/api/account/create", None),
+    ("lastfm_alt_api_secret", "Shared secret", "From the same page", "•"),
+)
+LASTFM_HELP = "Songs that aren't on Spotify are scrobbled to this account."
 
 
 def clock(ms: int) -> str:
@@ -227,7 +233,7 @@ class StatusWindow:
     CHOICES = 5  # match rows
     TITLES = {
         "status": "Connection", "history": "History", "match": "Which song is it?",
-        "settings": "Settings",
+        "settings": "Settings", "lastfm": "Last.fm alt account",
     }
 
     def __init__(
@@ -252,6 +258,7 @@ class StatusWindow:
         self._leave_job: str | None = None
         self._match_track: tuple[str, str] = ("", "")
         self._match_run = 0
+        self._lastfm_login: tuple[str, str, str] | None = None  # (key, secret, token)
         self.view = ""
         self._build()
         self.show_view("home" if engine.cfg.get("listenbrainz_user") else "welcome")
@@ -351,7 +358,7 @@ class StatusWindow:
         tk.Frame(outer, bg=self.BG, width=self.WIDTH, height=0).pack()
 
         self.header = self._frame(outer)
-        self.back_button = self._icon(self.header, glass.back, lambda: self.show_view("home"), "Back")
+        self.back_button = self._icon(self.header, glass.back, self._back, "Back")
         self.logo = tk.Label(
             self.header, bg=self.BG, bd=0,
             image=self._photo("logo", lambda: glass.glass(28, 28, 8, glass.ghost)))
@@ -368,17 +375,19 @@ class StatusWindow:
         self.body = self._frame(outer)
         self.views = {
             name: self._frame(self.body)
-            for name in ("main", "status", "history", "match", "settings", "welcome", "mini")
+            for name in (
+                "main", "status", "history", "match", "settings", "lastfm", "welcome", "mini")
         }
         self._build_main(self.views["main"])
         self._build_status(self.views["status"])
         self._build_history(self.views["history"])
         self._build_match(self.views["match"])
         self._build_settings(self.views["settings"])
+        self._build_lastfm(self.views["lastfm"])
         self._build_welcome(self.views["welcome"])
         self._build_mini(self.views["mini"])
         root.protocol("WM_DELETE_WINDOW", self._on_close)
-        root.bind("<Escape>", lambda e: self.view != "welcome" and self.show_view("home"))
+        root.bind("<Escape>", lambda e: self.view != "welcome" and self._back())
 
     def _build_main(self, view: tk.Frame) -> None:
         self.no_cover = self._photo("no-cover", lambda: glass.cover(None, COVER_SIZE, self.BG))
@@ -508,6 +517,40 @@ class StatusWindow:
         self.settings_message = self._label(view, 9, self.MUTED)
         self.settings_message.pack(fill="x", pady=(12, 6))
         self._button(view, "Save", self._save_settings, self.WIDTH - 4, primary=True).pack()
+        self._button(
+            view, "Last.fm alt account…", lambda: self.show_view("lastfm"), self.WIDTH - 4,
+        ).pack(pady=(8, 0))
+
+    def _build_lastfm(self, view: tk.Frame) -> None:
+        self._label(view, 9, self.MUTED, text=LASTFM_HELP).pack(fill="x", pady=(6, 0))
+        self.lastfm_vars: dict[str, tk.StringVar] = {}
+        grid = self._frame(view)
+        grid.pack(fill="x", pady=(8, 0))
+        grid.grid_columnconfigure(0, weight=1)
+        for i, (key, title, hint, show) in enumerate(LASTFM_SETTINGS):
+            var = self.lastfm_vars[key] = tk.StringVar()
+            self._label(grid, 10, weight="bold", text=title).grid(
+                row=i * 2, column=0, sticky="w", pady=(12 if i else 0, 0))
+            self._label(grid, 9, self.MUTED, text=hint).grid(row=i * 2 + 1, column=0, sticky="w")
+            self._entry(grid, var, self._save_lastfm, show or "", width=15, font=self._f(10)).grid(
+                row=i * 2, column=1, rowspan=2, sticky="e", pady=(12 if i else 0, 0))
+        self.lastfm_on = tk.BooleanVar()
+        tk.Checkbutton(
+            view, text="Scrobble songs that aren't on Spotify", variable=self.lastfm_on,
+            bg=self.BG, fg=self.TEXT, activebackground=self.BG, activeforeground=self.TEXT,
+            selectcolor=self.ENTRY_BG, highlightthickness=0, bd=0, font=self._f(10),
+            anchor="w",
+        ).pack(fill="x", pady=(12, 0))
+        self.lastfm_status = self._label(view, 9, self.MUTED)
+        self.lastfm_status.pack(fill="x", pady=(10, 0))
+        self.lastfm_message = self._label(view, 9, self.MUTED)
+        self.lastfm_message.pack(fill="x", pady=(4, 6))
+        row = self._frame(view)
+        row.pack(fill="x")
+        half = (self.WIDTH - 12) // 2
+        self.lastfm_connect = self._button(row, "Connect", self._connect_lastfm, half)
+        self.lastfm_connect.pack(side="left")
+        self._button(row, "Save", self._save_lastfm, half, primary=True).pack(side="right")
 
     def _build_welcome(self, view: tk.Frame) -> None:
         # step 1: who are you
@@ -560,6 +603,9 @@ class StatusWindow:
         if name == "settings":
             self._load_settings()
             self._text(self.settings_message, "", 9)
+        if name == "lastfm":
+            self._load_lastfm()
+            self._lastfm_say("", False)
         self.header.pack_forget()
         self.body.pack_forget()
         if name != "mini":
@@ -672,6 +718,141 @@ class StatusWindow:
             self._text(self.match_message, f"Could not save: {exc}", 10, lines=2)
             return
         self.show_view("home")
+
+    def _back(self) -> None:
+        self.show_view("settings" if self.view == "lastfm" else "home")
+
+    # ---------------------------------------------------------------- Last.fm
+    def _load_lastfm(self) -> None:
+        cfg = self.engine.cfg
+        for key, var in self.lastfm_vars.items():
+            var.set(str(cfg.get(key) or ""))
+        self.lastfm_on.set(bool(cfg.get("lastfm_alt_enabled")))
+        self._lastfm_login = None
+        self.lastfm_connect.configure(text="Connect")
+        self._refresh_lastfm()
+
+    def _refresh_lastfm(self) -> None:
+        self._text(self.lastfm_status, self.engine.alt_status(), 9, lines=2)
+
+    def _lastfm_say(self, text: str, error: bool) -> None:
+        self._text(self.lastfm_message, text, 9, lines=3, fg=self.WARN if error else self.MUTED)
+
+    def _lastfm_values(self) -> dict[str, Any]:
+        values: dict[str, Any] = {k: v.get().strip() for k, v in self.lastfm_vars.items()}
+        values["lastfm_alt_enabled"] = bool(self.lastfm_on.get())
+        cfg = self.engine.cfg
+        # A session belongs to one API key and one account: changing either
+        # means connecting again.
+        if (
+            values["lastfm_alt_api_key"] != cfg.get("lastfm_alt_api_key")
+            or values["lastfm_alt_api_secret"] != cfg.get("lastfm_alt_api_secret")
+            or (values["lastfm_alt_user"].casefold()
+                != str(cfg.get("lastfm_alt_user") or "").casefold())
+        ):
+            values["lastfm_alt_session_key"] = ""
+        return values
+
+    def _save_lastfm(self) -> None:
+        values = self._lastfm_values()
+        try:
+            self.engine.apply_settings(values)
+        except Exception as exc:
+            self._lastfm_say(f"Could not save: {exc}", True)
+            return
+        self._load_lastfm()
+        if values["lastfm_alt_enabled"] and not self.engine.cfg.get("lastfm_alt_session_key"):
+            self._lastfm_say("Saved. Press Connect to link the account.", False)
+        else:
+            self._lastfm_say("Saved", False)
+
+    def _connect_lastfm(self) -> None:
+        if self._checking:
+            return
+        if self._lastfm_login is not None:
+            self._finish_lastfm()
+            return
+        values = self._lastfm_values()
+        key, secret = values["lastfm_alt_api_key"], values["lastfm_alt_api_secret"]
+        if not key or not secret:
+            self._lastfm_say("Fill in the API key and shared secret first.", True)
+            return
+        self._checking = True
+        self._lastfm_say("Asking Last.fm…", False)
+
+        def start() -> tuple[str, str]:
+            client = lastfm.LastfmClient(key, secret)
+            token = client.get_token()
+            url = client.auth_url(token)
+            import webbrowser
+
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+            return token, url
+
+        def done(result: tuple[str, str] | None, error: Exception | None) -> None:
+            self._checking = False
+            if self.view != "lastfm":
+                return
+            if error is not None or result is None:
+                self._lastfm_say(f"Last.fm said no: {error}", True)
+                return
+            token, url = result
+            self._lastfm_login = (key, secret, token)
+            self.lastfm_connect.configure(text="Finish")
+            who = values["lastfm_alt_user"] or "your alt account"
+            self._lastfm_say(
+                f"In the browser, log in as {who} and allow access, then press Finish. "
+                f"No browser? Open {url}", False)
+            self.log.info("Last.fm login page: %s", url)
+
+        self._background(start, done)
+
+    def _finish_lastfm(self) -> None:
+        assert self._lastfm_login is not None
+        key, secret, token = self._lastfm_login
+        values = self._lastfm_values()
+        wanted = values["lastfm_alt_user"]
+        self._checking = True
+        self._lastfm_say("Checking with Last.fm…", False)
+
+        def done(result: tuple[str, str] | None, error: Exception | None) -> None:
+            self._checking = False
+            if self.view != "lastfm":
+                return
+            if error is not None or result is None:
+                text = str(error)
+                if getattr(error, "code", 0) == 14:  # token not authorised yet
+                    text = "Access isn't allowed yet. Allow it in the browser, then press Finish."
+                self._lastfm_say(text, True)
+                return
+            session_key, name = result
+            if wanted and name and name.casefold() != wanted.casefold():
+                self._lastfm_login = None
+                self.lastfm_connect.configure(text="Connect")
+                self._lastfm_say(
+                    f"You allowed access as {name}, not {wanted}. Log out of Last.fm, "
+                    f"log in as {wanted}, and press Connect again.", True)
+                return
+            updates = {
+                **values,
+                "lastfm_alt_api_key": key,
+                "lastfm_alt_api_secret": secret,
+                "lastfm_alt_session_key": session_key,
+                "lastfm_alt_user": name or wanted,
+                "lastfm_alt_enabled": True,
+            }
+            try:
+                self.engine.apply_settings(updates)
+            except Exception as exc:
+                self._lastfm_say(f"Could not save: {exc}", True)
+                return
+            self._load_lastfm()
+            self._lastfm_say("Connected. Songs Spotify doesn't have will be scrobbled here.", False)
+
+        self._background(lambda: lastfm.LastfmClient(key, secret).get_session(token), done)
 
     # ---------------------------------------------------------------- settings
     def _load_settings(self) -> None:
@@ -808,7 +989,7 @@ class StatusWindow:
         refresh = {
             "main": self._refresh_main, "status": self._refresh_status,
             "history": self._refresh_history, "welcome": self._refresh_welcome,
-            "mini": self._refresh_mini,
+            "mini": self._refresh_mini, "lastfm": lambda _snap: self._refresh_lastfm(),
         }.get(panel)
         if refresh is not None:
             refresh(snap)

@@ -32,8 +32,16 @@ from typing import Any, Callable
 import requests
 import tkinter as tk
 
-from . import __version__, glass
-from .matching import MATCH_THRESHOLD, artist_score, match_score, norm_text
+from . import __version__, glass, lastfm
+from .matching import (
+    GOOD_ENOUGH,
+    MATCH_THRESHOLD,
+    artist_score,
+    match_score,
+    norm_text,
+    rank,
+    search_queries,
+)
 
 USER_AGENT = f"ghost-tray/{__version__}"
 
@@ -46,7 +54,15 @@ DEFAULTS: dict[str, Any] = {
     "lead_in_seconds": 2.0,
     "volume_percent": 0,
     "bridge_token": "",  # shared with ghost-bridge.js; written by setup.sh
+    # Optional: scrobble songs that aren't on Spotify to another Last.fm
+    # account. `python -m ghost_tray lastfm-login` fills these in.
+    "lastfm_alt_enabled": False,
+    "lastfm_alt_api_key": "",
+    "lastfm_alt_api_secret": "",
+    "lastfm_alt_session_key": "",
+    "lastfm_alt_user": "",
 }
+LASTFM_KEYS = ("lastfm_alt_api_key", "lastfm_alt_api_secret", "lastfm_alt_session_key")
 
 LB_GRACE = 20.0  # seconds of ListenBrainz errors to ride out before pausing
 START_GRACE = 12.0  # seconds Spotify gets to actually start a track
@@ -61,6 +77,9 @@ CROSSFADE_SLACK_MS = 13_000
 DEEZER_SEARCH = "https://api.deezer.com/search"
 COVER_HOSTS = ("dzcdn.net", "scdn.co", "spotifycdn.com")
 COVER_SIZE = 352
+
+SEARCH_LIMIT = 20  # results asked for per Spotify search
+FOUND_TTL = 6 * 3600.0  # seconds a search result is reused for the same song
 
 
 class ConfigError(RuntimeError):
@@ -115,6 +134,12 @@ def validate_config(
     except (TypeError, ValueError) as exc:
         raise ConfigError("Volume (volume_percent) must be a number from 0 to 100") from exc
     cfg["bridge_token"] = str(cfg.get("bridge_token") or "").strip()
+    for key in (*LASTFM_KEYS, "lastfm_alt_user"):
+        cfg[key] = str(cfg.get(key) or "").strip()
+    enabled = cfg.get("lastfm_alt_enabled")
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
+    cfg["lastfm_alt_enabled"] = bool(enabled)
     cfg["bridge_url"] = (
         str(cfg.get("bridge_url") or "").strip().rstrip("/") or DEFAULTS["bridge_url"]
     )
@@ -279,9 +304,10 @@ class ListenBrainzClient:
 
     def now_playing(self) -> dict[str, Any] | None:
         listens = self._get("/playing-now").get("listens") or []
-        if not listens:
+        if not isinstance(listens, list) or not listens or not isinstance(listens[0], dict):
             return None
-        metadata = (listens[0] or {}).get("track_metadata") or {}
+        metadata = listens[0].get("track_metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
         name = str(metadata.get("track_name") or "").strip()
         artist = str(metadata.get("artist_name") or "").strip()
         if not name or not artist:
@@ -295,25 +321,45 @@ class ListenBrainzClient:
         return {
             "name": name,
             "artist": artist,
+            "album": str(metadata.get("release_name") or "").strip(),
             "duration_ms": max(0, duration_ms),
             "on_spotify": self._on_spotify(metadata),
         }
 
-    def recent(self, count: int = 5) -> list[dict[str, Any]]:
+    def recent(self, count: int = 5, min_ts: int = 0) -> list[dict[str, Any]]:
+        """Finished listens, newest first. `min_ts`: only those after it."""
         count = max(1, min(int(count), 100))
-        listens = self._get("/listens", params={"count": count}).get("listens") or []
+        params: dict[str, Any] = {"count": count}
+        if min_ts > 0:
+            params["min_ts"] = int(min_ts)
+        listens = self._get("/listens", params=params).get("listens") or []
         out: list[dict[str, Any]] = []
-        for item in listens:
-            metadata = (item or {}).get("track_metadata") or {}
+        for item in listens if isinstance(listens, list) else []:
+            if not isinstance(item, dict):
+                continue
+            metadata = item.get("track_metadata")
+            metadata = metadata if isinstance(metadata, dict) else {}
             name = str(metadata.get("track_name") or "").strip()
             artist = str(metadata.get("artist_name") or "").strip()
+            try:
+                listened_at = int(item.get("listened_at") or 0)
+            except (TypeError, ValueError):
+                listened_at = 0
             if not name or not artist:
                 continue
+            extra = metadata.get("additional_info")
+            extra = extra if isinstance(extra, dict) else {}
+            try:
+                duration_ms = int(extra.get("duration_ms") or 0) or int(extra.get("duration") or 0) * 1000
+            except (TypeError, ValueError):
+                duration_ms = 0
             out.append(
                 {
                     "name": name,
                     "artist": artist,
-                    "listened_at": int(item.get("listened_at") or 0),
+                    "album": str(metadata.get("release_name") or "").strip(),
+                    "duration_ms": max(0, duration_ms),
+                    "listened_at": listened_at,
                     "on_spotify": self._on_spotify(metadata),
                 }
             )
@@ -373,6 +419,7 @@ class BridgeClient:
         self._server: Any = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._found: dict[str, tuple[float, dict[str, Any]]] = {}  # search cache
 
     def start(self) -> None:
         with self._lock:
@@ -706,42 +753,77 @@ class BridgeClient:
     def state(self) -> dict[str, Any]:
         return self._command("state", timeout=6.0)
 
-    def search(self, name: str, artist: str) -> list[dict[str, Any]]:
-        """Everything Spotify suggests for a track, unfiltered."""
-        data = self._command("search", {"q": f"{name} {artist}".strip()}, timeout=10.0)
+    def _search(self, query: str) -> list[dict[str, Any]]:
+        """Everything Spotify suggests for one search term, unfiltered."""
+        data = self._command(
+            "search", {"q": query.strip(), "limit": SEARCH_LIMIT}, timeout=10.0
+        )
         items = data.get("items")
         return [
             i for i in (items if isinstance(items, list) else [])
             if isinstance(i, dict) and str(i.get("uri") or "").startswith("spotify:")
         ]
 
+    def search(self, name: str, artist: str) -> list[dict[str, Any]]:
+        """Candidates for a track, best match first (for choosing by hand)."""
+        pool: list[dict[str, Any]] = []
+        for i, query in enumerate(search_queries(name, artist)[:2]):
+            try:
+                pool.extend(self._search(query))
+            except BridgeError:
+                if i == 0:
+                    raise
+        return [item for _, item in rank(name, artist, pool)]
+
     def search_track(
-        self, name: str, artist: str, duration_ms: int = 0
+        self, name: str, artist: str, duration_ms: int = 0, album: str = ""
     ) -> dict[str, Any] | None:
-        items = self.search(name, artist)
+        """The best Spotify match, or None. Tries broader search terms until
+        one gives a confident match, so odd spellings still find the song."""
+        key = f"{norm_text(artist)}|{norm_text(name)}|{duration_ms // 5000}"
+        with self._lock:
+            hit = self._found.get(key)
+        if hit is not None and time.monotonic() - hit[0] < FOUND_TTL:
+            return dict(hit[1])
+        pool: list[dict[str, Any]] = []
         best: tuple[float, dict[str, Any]] | None = None
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            score = match_score(
-                name, artist, str(item.get("name") or ""), str(item.get("artist") or "")
-            )
-            length = int(item.get("duration_ms") or 0)
-            if score and duration_ms and length and abs(length - duration_ms) > 15_000:
-                score -= 0.1  # right name, but probably another version
-            if best is None or score > best[0]:
-                best = (score, item)
-        if best is None or best[0] < MATCH_THRESHOLD or not best[1].get("uri"):
+        for i, query in enumerate(search_queries(name, artist)):
+            try:
+                pool.extend(self._search(query))
+            except BridgeError:
+                if i == 0:
+                    raise  # Spotify can't search at all: not "no match"
+                self.log.info("extra search %r failed; using what we have", query)
+                break
+            ranked = rank(name, artist, pool, duration_ms, album)
+            best = ranked[0] if ranked else None
+            if best is not None and best[0] >= GOOD_ENOUGH:
+                break
+        if best is None or best[0] < MATCH_THRESHOLD:
             return None
-        item = best[1]
-        return {
+        score, item = best
+        try:
+            length = max(0, int(item.get("duration_ms") or 0))
+        except (TypeError, ValueError):
+            length = 0
+        found = {
             "uri": str(item["uri"]),
             "name": str(item.get("name") or name),
             "artist": str(item.get("artist") or artist),
-            "duration_ms": int(item.get("duration_ms") or 0),
+            "duration_ms": length,
             "image": str(item.get("image") or ""),
-            "score": best[0],
+            "score": score,
         }
+        with self._lock:
+            if len(self._found) >= 256:
+                self._found.pop(next(iter(self._found)))
+            self._found[key] = (time.monotonic(), dict(found))
+        return found
+
+    def forget_found(self) -> None:
+        """Search afresh next time (a remembered match would not play)."""
+        with self._lock:
+            self._found.clear()
 
     def set_volume(self, percent: int) -> None:
         self._command("volume", {"percent": percent}, timeout=5.0)
@@ -1008,6 +1090,97 @@ class Engine:
             str(config.get("bridge_token") or ""),
         )
         self._read_numbers(config)
+        # Whether Spotify has a song, as far as we found out (key -> bool).
+        self._on_spotify: dict[str, bool] = {}
+        self.alt: lastfm.AltScrobbler | None = None
+        self._running = False
+        self._setup_alt(config)
+
+    # ------------------------------------------------------------- alt scrobbles
+    def _setup_alt(self, cfg: dict[str, Any]) -> None:
+        """(Re)start the alt Last.fm scrobbler to match the settings."""
+        old, self.alt = self.alt, None
+        if old is not None:
+            old.stop()
+        if not cfg.get("lastfm_alt_enabled"):
+            return
+        if not all(cfg.get(k) for k in LASTFM_KEYS):
+            self.log.warning(
+                "alt Last.fm scrobbles are on but not connected yet; "
+                "press Connect in Settings → Last.fm alt account")
+            return
+        self.alt = lastfm.AltScrobbler(
+            lastfm.LastfmClient(
+                cfg["lastfm_alt_api_key"], cfg["lastfm_alt_api_secret"],
+                cfg["lastfm_alt_session_key"],
+            ),
+            self.config_file.with_name("alt-scrobbles.json"),
+            self.log,
+            self._alt_fetch,
+            self.spotify_has,
+            previous=old,
+        )
+        if self._running:
+            self._start_alt()
+
+    def _start_alt(self) -> None:
+        if self.alt is not None:
+            self.log.info(
+                "alt scrobbles on: songs not on Spotify go to Last.fm user %s",
+                self.cfg.get("lastfm_alt_user") or "(unknown)")
+            self.alt.start()
+
+    def alt_status(self) -> str:
+        """One line about the alt Last.fm account, for the window."""
+        cfg = self.cfg
+        if not all(cfg.get(k) for k in LASTFM_KEYS):
+            return "Not connected yet"
+        who = cfg.get("lastfm_alt_user") or "your alt account"
+        if not cfg.get("lastfm_alt_enabled"):
+            return f"Connected as {who}, but turned off"
+        alt = self.alt
+        if alt is not None and alt.problem:
+            return f"Last.fm problem: {alt.problem}"
+        sent = alt.sent_total if alt is not None else 0
+        return f"Connected as {who}" + (f" · {sent} sent since start" if sent else "")
+
+    def _alt_fetch(self, min_ts: int) -> list[dict[str, Any]]:
+        with self.lock:
+            client = self.listenbrainz
+        if not client.user:
+            return []
+        return client.recent(100, min_ts=min_ts)
+
+    def _know(self, key: str, found: bool) -> None:
+        with self.lock:
+            if len(self._on_spotify) >= 2000:
+                self._on_spotify.pop(next(iter(self._on_spotify)))
+            self._on_spotify[key] = found
+
+    def spotify_has(self, listen: dict[str, Any]) -> bool | None:
+        """Is this song on Spotify? None while Spotify can't be asked."""
+        key = ListenBrainzClient.track_key(listen)
+        with self.lock:
+            if key in self._matches:
+                return self._matches[key] is not None  # chosen by hand
+            known = self._on_spotify.get(key)
+        if known is not None:
+            return known
+        if not self.bridge.extension_connected():
+            return None
+        try:
+            found = self.bridge.search_track(
+                listen["name"], listen["artist"], int(listen.get("duration_ms") or 0),
+                str(listen.get("album") or ""),
+            )
+        except BridgeError:
+            return None
+        self._know(key, found is not None)
+        return found is not None
+
+    def _elsewhere(self, info: dict[str, Any] | None) -> None:
+        if self.alt is not None:
+            self.alt.playing_elsewhere(info)
 
     def _read_numbers(self, cfg: dict[str, Any]) -> None:
         self.poll_interval = float(cfg["poll_interval"])
@@ -1317,6 +1490,7 @@ class Engine:
             return True
 
     def _go_idle(self, reason: str) -> None:
+        self._elsewhere(None)
         with self._client_lock:
             was_active = self._client_active
             done = self._release()
@@ -1417,6 +1591,8 @@ class Engine:
                 self._lb_last_ok = float("-inf")
                 self._lb_retry_at = float("-inf")
                 self._lb_ok = None
+            alt_changed = any(
+                cfg.get(k) != old.get(k) for k in (*LASTFM_KEYS, "lastfm_alt_enabled"))
             self._read_numbers(cfg)
             # Keep the current track playing; only re-check skipped tracks
             # (the skip threshold may have changed). Volume is re-applied by
@@ -1424,6 +1600,8 @@ class Engine:
             if self._hold is not None and self._hold.reason == "skipped":
                 self._hold = None
             self._logged.clear()
+        if alt_changed:
+            self._setup_alt(cfg)
         self._wake.set()
         self.log.info("settings saved and applied from GUI")
         return cfg
@@ -1519,6 +1697,8 @@ class Engine:
             if tries >= MAX_STARTS:
                 self._failed_starts = ("", 0)
                 self.log.info("skip: Spotify won't play %s — %s", play.artist, play.name)
+                self.bridge.forget_found()
+                self._know(play.key, False)
                 self._show_cover(None)
                 self._hold_track(
                     play.key, "skipped", track, "skipped", "Spotify can't play this song",
@@ -1691,7 +1871,8 @@ class Engine:
             chosen, resolved = self.match_choice(*track)
             if not chosen:
                 resolved = self.bridge.search_track(
-                    track[0], track[1], int(info.get("duration_ms") or 0)
+                    track[0], track[1], int(info.get("duration_ms") or 0),
+                    str(info.get("album") or ""),
                 )
         except Exception as exc:
             self._show_cover(None)
@@ -1699,6 +1880,8 @@ class Engine:
             return
         if resolved is None:
             self._show_cover(None)
+            self._know(key, False)
+            self._elsewhere(info)
             if chosen:
                 self._hold_track(
                     key, "skipped", track, "skipped",
@@ -1749,6 +1932,8 @@ class Engine:
             self._bridge_failed(exc, track)
             return
         self.log.info("playing %s (match %.2f)", label, float(resolved.get("score") or 0.0))
+        self._know(key, True)
+        self._elsewhere(None)
         self._record(track, "Mirrored", True, again=repeat_began is not None)
         self._set_state("mirroring", track=track)
         self._request_cover(
@@ -1783,11 +1968,17 @@ class Engine:
             self.log.info("ghost-bridge reachable at %s", self.bridge.base_url)
         except BridgeError as exc:
             self.log.warning("%s", exc)  # the message already says how to fix it
+        self._running = True
+        self._start_alt()
         while not self.stop_event.is_set():
             try:
                 self._tick()
+                self._logged.pop("tick", None)
             except Exception as exc:
-                self.log.exception("unexpected tick failure: %s", exc)
+                # Full details once; a repeat of the same failure stays quiet.
+                if self._logged.get("tick") != repr(exc):
+                    self._logged["tick"] = repr(exc)
+                    self.log.exception("unexpected tick failure: %s", exc)
             if self.stop_event.is_set():
                 break
             self._wake.wait(self.poll_interval)
@@ -1804,6 +1995,9 @@ class Engine:
         self._wake.set()
 
     def _shutdown(self) -> None:
+        self._running = False
+        if self.alt is not None:
+            self.alt.stop()
         with self._client_lock:
             active = self._client_active
             if self._release() and active:
@@ -2062,6 +2256,12 @@ def signal_running_instance() -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["lastfm-login"]:
+        return lastfm.login(config_path())
+    if argv:
+        print("usage: python -m ghost_tray [lastfm-login]", file=sys.stderr)
+        return 2
     # Launching the app while it is already running should open the existing
     # window instead of starting a second engine (which would fail on port 9100).
     if signal_running_instance():

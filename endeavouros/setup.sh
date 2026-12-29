@@ -212,9 +212,14 @@ for key, value in defaults.items():
         cfg[key] = value
         changed = True
 if changed:
-    with open(path, "w", encoding="utf-8") as fh:
+    # Atomic and private from the start: the file holds tokens.
+    import os
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, indent=2)
         fh.write("\n")
+    os.replace(tmp, path)
     print(f"migrated {path}")
 PY
 }

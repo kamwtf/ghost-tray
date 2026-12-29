@@ -65,7 +65,7 @@ class WindowTest(unittest.TestCase):
         for state in ("mirroring", "skipped", "error"):
             self.engine._set_state(state, track=(LONG, LONG), note=LONG)
             self.engine._record((LONG, LONG), "You used Spotify", False)
-            for view in ("home", "status", "history", "match", "settings", "mini"):
+            for view in ("home", "status", "history", "match", "settings", "lastfm", "mini"):
                 self.window.show_view(view)
                 self.pump()
                 self.root.update()
@@ -95,6 +95,84 @@ class WindowTest(unittest.TestCase):
         self.window.vars["volume_percent"].set("30")
         self.window._save_settings()
         self.assertEqual(self.engine.cfg["volume_percent"], 30)
+
+    def fake_lastfm(self, name="alt-me", allowed=True):
+        from ghost_tray import lastfm
+
+        class Client:
+            def __init__(self, key, secret, session_key="", http=None):
+                self.key = key
+
+            def get_token(self):
+                return "tok"
+
+            def auth_url(self, token):
+                return "https://www.last.fm/api/auth/?token=" + token
+
+            def get_session(self, token):
+                if not allowed:
+                    raise lastfm.LastfmError("not authorised", 14)
+                return "sess-" + self.key, name
+
+        original = window.lastfm.LastfmClient
+        window.lastfm.LastfmClient = Client
+        self.addCleanup(setattr, window.lastfm, "LastfmClient", original)
+        import webbrowser
+        self.addCleanup(setattr, webbrowser, "open", webbrowser.open)
+        webbrowser.open = lambda url: None
+
+    def connect(self):
+        w = self.window
+        w._connect_lastfm()
+        self.pump(lambda: w.lastfm_connect.cget("text") == "Finish")
+        w._connect_lastfm()
+        self.pump(lambda: not w._checking)
+
+    def test_last_fm_account_connects_from_settings(self):
+        self.fake_lastfm()
+        w = self.window
+        w.show_view("settings")
+        w.show_view("lastfm")
+        w._connect_lastfm()
+        self.assertIn("API key", w.lastfm_message.cget("text"))
+        w.lastfm_vars["lastfm_alt_user"].set("alt-me")
+        w.lastfm_vars["lastfm_alt_api_key"].set("k")
+        w.lastfm_vars["lastfm_alt_api_secret"].set("s")
+        self.connect()
+        cfg = self.engine.cfg
+        self.assertEqual((cfg["lastfm_alt_session_key"], cfg["lastfm_alt_user"]), ("sess-k", "alt-me"))
+        self.assertTrue(cfg["lastfm_alt_enabled"])
+        self.assertIsNotNone(self.engine.alt)
+        self.assertIn("Connected as alt-me", w.lastfm_status.cget("text"))
+        w._back()
+        self.assertEqual(w.view, "settings")
+        # Turning it off keeps the connection.
+        w.show_view("lastfm")
+        w.lastfm_on.set(False)
+        w._save_lastfm()
+        self.assertIsNone(self.engine.alt)
+        self.assertEqual(self.engine.cfg["lastfm_alt_session_key"], "sess-k")
+
+    def test_last_fm_refuses_the_wrong_account(self):
+        self.fake_lastfm(name="main-me")
+        w = self.window
+        w.show_view("lastfm")
+        for key, value in (("lastfm_alt_user", "alt-me"), ("lastfm_alt_api_key", "k"),
+                           ("lastfm_alt_api_secret", "s")):
+            w.lastfm_vars[key].set(value)
+        self.connect()
+        self.assertIn("not alt-me", w.lastfm_message.cget("text").replace("\n", " "))
+        self.assertEqual(self.engine.cfg["lastfm_alt_session_key"], "")
+
+    def test_last_fm_waits_until_access_is_allowed(self):
+        self.fake_lastfm(allowed=False)
+        w = self.window
+        w.show_view("lastfm")
+        w.lastfm_vars["lastfm_alt_api_key"].set("k")
+        w.lastfm_vars["lastfm_alt_api_secret"].set("s")
+        self.connect()
+        self.assertIn("Allow it", w.lastfm_message.cget("text").replace("\n", " "))
+        self.assertEqual(w.lastfm_connect.cget("text"), "Finish")  # can try again
 
     def test_picking_the_right_song(self):
         self.play()
