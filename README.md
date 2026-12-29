@@ -72,7 +72,9 @@ After it finishes:
 
 - **Free Spotify accounts work.** No Spotify token, Web API playback or developer dashboard needed.
 - **Real playback, real history.** Spotify's own client streams the track, so play counts, presence and Wrapped reflect real listening.
-- **ListenBrainz only.** No Last.fm and no extra scrobbler credentials. A user token is optional.
+- **ListenBrainz in, nothing else needed.** A ListenBrainz username is enough; a user token is optional.
+- **Optional alt Last.fm account.** Songs Spotify doesn't have can be scrobbled to a second Last.fm account (`python -m ghost_tray lastfm-login`; see the edition READMEs).
+- **Thorough matching.** Several searches per song (full title, cleaned title + main artist, title only), live/remix/sped-up/re-recorded versions kept apart, and length, album and greyed-out tracks used to pick the right copy.
 - **Localhost bridge.** The Python app listens on `127.0.0.1:9100`; the Spicetify extension polls it and drives `Spicetify.Player` inside Spotify.
 - **Cover-first window.** Big album art (from Deezer's public search, no account or key; falls back to Spotify's own cover) with live progress, a history of what was mirrored or skipped and why, a mini bar, and **Wrong song?** to correct a match for good. When something breaks, it shows exactly which step failed.
 - **Tray controls.** A glass ghost: bright = mirroring, dim = idle, pause badge = paused, ! badge = error. Menu: **Open window**, **Pause/Resume**, **Quit**. Quit pauses Spotify before exiting.
@@ -106,6 +108,7 @@ Config lives at `~/.config/ghost-tray/config.json` and can be edited there or li
 | `lead_in_seconds` | `2` | Start position inside the mirrored track (0 = from the start) |
 | `volume_percent` | `0` | Spotify volume while mirroring (0 = silent); your own volume is restored afterwards |
 | `bridge_token` | set by setup | Secret shared with `ghost-bridge.js`; leave it alone |
+| `lastfm_alt_enabled` | `false` | Scrobble songs that aren't on Spotify to a second Last.fm account; set up with `python -m ghost_tray lastfm-login` |
 
 ## Quick checks
 

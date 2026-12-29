@@ -44,6 +44,42 @@ Edit `~/.config/ghost-tray/config.json`:
 | `volume_percent` | Spotify volume while mirroring (default 0, silent); your own volume is restored afterwards |
 | `bridge_token` | secret shared with the Spotify extension; written by setup, leave it alone |
 
+
+## Optional: scrobble songs Spotify doesn't have to a second Last.fm account
+
+Spotify scrobbles what it plays to your main Last.fm account by itself. Songs
+ghost-tray can't find on Spotify never get there, so ghost-tray can send those
+to another ("alt") Last.fm account instead.
+
+1. Create a Last.fm API account at https://www.last.fm/api/account/create
+   (any account can own it) and note the **API key** and **shared secret**.
+2. Run the login helper and follow it. Log in to the browser as your **alt** account
+   when it opens the Last.fm page:
+
+   ```bash
+   cd ~/.local/share/ghost-tray && venv/bin/python -m ghost_tray lastfm-login
+   systemctl --user restart ghost-tray.service
+   ```
+
+It saves the key, secret and session key in `config.json` (readable by you only).
+Keep them out of chats, screenshots and git.
+
+How it decides: it reads your finished ListenBrainz listens (the ones your music
+app's scrobbler already counted, with their real timestamps). A listen made on
+Spotify itself is skipped. Every other listen is scrobbled to the alt account
+only if Spotify has no match for it (or you picked "never mirror" under **Wrong
+song?**). While Spotify is closed the check waits, and nothing older than 13 days
+is sent. Only listens made after you turn it on are copied, never older history.
+What was sent is remembered in `~/.config/ghost-tray/alt-scrobbles.json`, so
+nothing is scrobbled twice. Turn it off with `"lastfm_alt_enabled": false`.
+
+| Key | What it means |
+|---|---|
+| `lastfm_alt_enabled` | `true` to scrobble songs that aren't on Spotify to the alt account |
+| `lastfm_alt_api_key` / `lastfm_alt_api_secret` | your Last.fm API key and shared secret |
+| `lastfm_alt_session_key` | written by `lastfm-login`; a permanent key for the alt account |
+| `lastfm_alt_user` | the alt account's name (shown in the log) |
+
 ## Day to day
 
 - Tray icon (black and white glass ghost): bright ghost = mirroring, dim ghost = idle, ghost with a pause badge = paused, ghost with a ! badge = error (bridge unavailable or other problem). Menu: Open window, Pause/Resume, Quit. Left-click opens the window where Mint's tray supports activation; the menu's Open window item always does.
